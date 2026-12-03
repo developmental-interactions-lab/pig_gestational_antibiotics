@@ -1,0 +1,3355 @@
+---
+title: "R Notebook - 16S data analysis in a Gestational Antibiotics study"
+output: html_notebook
+---
+
+R scripts for analysing 16S rRNA gene amplicon sequencing data in a pig gestational antibiotics study.
+
+Preprint:
+Mahmud MR, Orro R, Munsterhjelm C, Pessa-Morikawa T, Ahlqvist T, Junnikkala S, König E, Pujolassos M,  Calle ML,  Kwon HN,  Oliviero C,  Heinonen M, Niku M. Impact of gestational antibiotics on maternal and offspring gut microbiota and growth in pigs. bioRxiv 2025.11.08.687112; doi: https://doi.org/10.1101/2025.11.08.687112
+
+Generative AI (primarily Claude Sonnet 4.5; complemented by Claude Opus 5 and ChatGPT 6) was used to assist in coding. The scripts were validated by humans.
+
+#Prepare packages and install
+
+```{r}
+
+# First time setting up:
+# Latest version of bioconductor
+#if (!require("BiocManager", quietly = TRUE))
+#  install.packages("BiocManager")
+#BiocManager::install(version = "3.22")
+
+# Install phyloseq if needed
+BiocManager::install("phyloseq")
+
+#Install everything else which is needed
+BiocManager::install("microbiome/mia")
+BiocManager::install("microbiome")
+BiocManager::install("scater")
+if( !require(ggsignif) ){
+  install.packages(ggsignif)
+}
+
+#BiocManager::install("S4Vectors")
+#BiocManager::install("biobakery/maaslin3")
+
+install.packages("ggpubr")
+#install.packages("devtools")
+#install.packages("tidyverse")
+#install.packages("readxl")
+#install.packages("rmarkdown")
+#install.packages("openxlsx")
+
+# Load general data handling libraries
+library("dplyr")
+library("tidyverse")
+library("tibble") 
+
+# Load general microbiota and statistics libraries
+library("phyloseq")
+library("microbiome")
+library("vegan")
+
+# Load general graphics etc libraries
+library("ggplot2")
+library("RColorBrewer")
+library("patchwork")
+library("ggsignif")
+library("openxlsx")
+library("readxl") 
+library("patchwork") 
+library("ggpubr")
+library("viridis")
+```
+
+#Import data from QIIME2 to R / phyloseq
+
+Start with the QIIME2 output data files (*.qza):
+
+  rooted-tree.qza
+  sample-metadata.tsv
+  table.qza
+  taxonomy.qza  #Here, we used Greengenes2 taxonomy
+
+Use the qiime2R package to directly import as phyloseq, or the manual approach described below.
+  
+##Import directly from QIIME2 data files using qiime2R
+
+```{r}
+# Install if needed
+#devtools::install_github("jbisanz/qiime2R")
+
+library(qiime2R)
+
+# Import directly from QIIME2 artifacts
+physeq <- qza_to_phyloseq(
+  features = "table.qza",           # feature count table
+  tree = "rooted-tree.qza",         # phylogenetic tree (optional)
+  taxonomy = "taxonomy.qza",        # taxonomy
+  metadata = "metadata.txt"         # sample metadata
+)
+
+physeq
+```
+
+Then clean up the taxonomy like explained below for the manual approach - just first extract it from the physeq object and in the end put it back:
+
+```{r}
+# Extract taxonomy table
+tax <- as.data.frame(tax_table(physeq))
+
+# It's already largely cleaned by the package, so
+tax.clean <- tax
+
+#Then process as instructed below, from "Remove taxonomy level indicators"
+
+# And after processing, replace taxonomy table in phyloseq object
+tax_table(physeq) <- tax_table(as.matrix(tax.clean))
+```
+
+##Manual import from QIIME2 data files to phyloseq
+
+For the manual import approach, first use QIIME to export all of these (in the terminal):
+
+  for i in *.qza; do
+  qiime tools export --input-path $i --output-path .
+  done
+  
+Use biom (in terminal) to convert to tsv:
+
+  biom convert -i feature-table.biom -o feature-table.tsv --to-tsv
+  
+You should get these files:
+
+  feature-table.tsv
+  sample-metadata.tsv
+  taxonomy.tsv
+  tree.nwk
+
+Change the first line of taxonomy.tsv (i.e. the header) exactly to this (without ""; using text editor such as nano):
+
+"#OTUID		taxonomy	confidence"
+
+Then use the R code below to build the phyloseq object and clean up the Greengenes2 taxonomy:
+
+```{r}
+#This code is adapted from Yan Hui: https://www.yanh.org/2021/01/01/microbiome-r/
+
+#Read the feature table, taxonomy and metadata
+otu <- read.table(file = "feature-table.tsv",sep = "\t", header = T, row.names = 1,comment.char = "")
+taxonomy <- read.table(file = "taxonomy.tsv", sep = "\t", header = T ,row.names = 1)
+metadata <- read.table(file = "metadata.tsv", sep = "\t", header = T, row.names = 1, dec = ",")
+#metadata<-drop_na(metadata)
+
+# Clean the taxonomy, Greengenes2 format
+tax <- taxonomy %>%
+  dplyr::select(Taxon) %>% 
+  separate(Taxon,c("Kingdom", "Phylum", "Class", "Order", "Family", "Genus", "Species"), ";")
+
+#Remove the taxonomy level indicators
+tax.clean <- data.frame(row.names = row.names(tax),
+                        Kingdom = str_replace(tax[,1], "k__",""),
+                        Phylum = str_replace(tax[,2], "p__",""),
+                        Class = str_replace(tax[,3], "c__",""),
+                        Order = str_replace(tax[,4], "o__",""),
+                        Family = str_replace(tax[,5], "f__",""),
+                        Genus = str_replace(tax[,6], "g__",""),
+                        Species = str_replace(tax[,7], "s__",""),
+                        stringsAsFactors = FALSE)
+
+#Process missing taxonomy data
+tax.clean[is.na(tax.clean)] <- ""
+tax.clean[tax.clean=="__"] <- ""
+
+#Replace missing names with "Unclassified" + higher level taxonomy
+for (i in 1:nrow(tax.clean)){
+  if (tax.clean[i,7] != ""){
+    tax.clean$Species[i] <- paste(tax.clean$Genus[i], tax.clean$Species[i], sep = " ")
+  } else if (tax.clean[i,2] == ""){
+    kingdom <- paste("Unclassified", tax.clean[i,1], sep = " ")
+    tax.clean[i, 2:7] <- kingdom
+  } else if (tax.clean[i,3] == ""){
+    phylum <- paste("Unclassified", tax.clean[i,2], sep = " ")
+    tax.clean[i, 3:7] <- phylum
+  } else if (tax.clean[i,4] == ""){
+    class <- paste("Unclassified", tax.clean[i,3], sep = " ")
+    tax.clean[i, 4:7] <- class
+  } else if (tax.clean[i,5] == ""){
+    order <- paste("Unclassified", tax.clean[i,4], sep = " ")
+    tax.clean[i, 5:7] <- order
+  } else if (tax.clean[i,6] == ""){
+    family <- paste("Unclassified", tax.clean[i,5], sep = " ")
+    tax.clean[i, 6:7] <- family
+  } else if (tax.clean[i,7] == ""){
+    tax.clean$Species[i] <- paste("Unclassified",tax.clean$Genus[i], sep = " ")
+  }
+}
+
+# Then build the phyloseq object
+OTU = otu_table(as.matrix(otu), taxa_are_rows = TRUE)
+TAX = phyloseq::tax_table(as.matrix(tax.clean))
+SAMPLE <- sample_data(metadata)
+TREE = read_tree("tree.nwk")
+
+physeq <- phyloseq(OTU,TAX,SAMPLE,TREE)
+physeq
+
+```
+
+##Export the phyloseq object as RDS for future use (at several taxonomic levels)
+
+```{r}
+# Generate versions for species and genus level analyses:
+ps_species <- tax_glom(phyloseq, taxrank = "Species", NArm = FALSE) # Retain NA taxa
+ps_genus <- tax_glom(phyloseq, taxrank = "Genus", NArm = FALSE) # Retain NA taxa
+
+# If needed, subset to split to several different files
+# For example, using "sample_title" and subsetting for "Piglet feces":
+physeq_pig_feces <- subset_samples(physeq, sample_title == "Piglet feces")
+ps_pig_feces_species <- subset_samples(ps_species, sample_title == "Piglet feces")
+ps_pig_feces_genus <- subset_samples(ps_genus, sample_title == "Piglet feces")
+
+# Save to RDS
+saveRDS(physeq, file="phyloseq_data_ASV.rds")
+saveRDS(ps_species, file="phyloseq_data_SPECIES.rds")
+saveRDS(ps_genus, file="phyloseq_data_GENUS.rds")
+saveRDS(physeq_pig_feces, file="phyloseq_pig_feces_ASV.rds")
+saveRDS(ps_pig_feces_species, file="phyloseq_pig_feces_SPECIES.rds")
+saveRDS(ps_pig_feces_genus, file="phyloseq_pig_feces_GENUS.rds")
+```
+
+# Visualize microbiota compositions using microViz
+
+```{r}
+# Install if needed
+#install.packages(
+#  "microViz",
+#  repos = c(davidbarnett = "https://david-barnett.r-universe.dev", getOption("repos"))
+#)
+
+library(microViz)
+
+# Set some options
+knitr::opts_chunk$set(fig.height = 6, fig.width = 9)
+options(width = 100)
+
+# Load phyloseq object from RDS file if needed
+physeq <- readRDS("phyloseq_pig_feces.rds")
+
+# Just to label output files
+sampletype <- "pig_feces"
+
+# Remove very rare taxa (adjust for your needs), convert to relative abundances and do some cleaning
+ps <- physeq %>%
+  tax_filter(min_prevalence = 2, min_total_abundance = 100) %>%
+  tax_fix() %>%
+  phyloseq_validate() %>%
+  transform_sample_counts(function(x) x / sum(x))
+
+# If needed, convert variables to factors
+# sample_data(ps)$exp_group <- as.factor(sample_data(ps)$exp_group)
+
+#######################
+# To plot every sample 
+#######################
+
+#Genus level plots
+
+# Some settings, adjust for your needs
+ntaxa <- 20
+plot_width <- 7
+plot_height <- 6
+
+# Actual plotting - with some optional settings
+plot_comp <- ps %>%
+  #ps_arrange(sow_parity, target="sample_data") %>%
+  #ps_filter(timepoint == 2) %>%
+  comp_barplot(
+  tax_level = "Genus",
+  #facet_by = "timepoint, exp_group",
+  #sample_order ="asis",
+  merge_other = FALSE, 
+  n_taxa = ntaxa,
+  #bar_outline_colour = NA,
+  label = "sow_parity",)+
+  #label = "sex",)+
+    scale_y_reverse()+
+    labs(y = "relative abundance")+
+  facet_grid(
+  #rows = vars(timepoint),
+    cols = vars(timepoint, exp_group),
+    scales = "free", space = "free" # these options are critically important!
+  )
+
+# Export as PDF
+ggsave(paste("comp_barplot-",sampletype,"-genus-bycomp-outlines.pdf",sep=""), plot = plot_comp, width = plot_width, height = plot_height, device = "pdf")
+
+#Phylum level plots
+
+ntaxa <- 10
+plot_width <- 5
+plot_height <- 6
+
+plot_comp <- ps %>%
+  #ps_arrange(sow_parity, target="sample_data") %>%
+  #ps_filter(timepoint == 2) %>%
+  comp_barplot(
+  tax_level = "Phylum",
+  #facet_by = "timepoint, exp_group",
+  #sample_order ="asis",
+  merge_other = FALSE, 
+  n_taxa = ntaxa,
+  #bar_outline_colour = NA,
+  label = "sow_parity",)+
+  #label = "sex",)+
+    scale_y_reverse()+
+    labs(y = "relative abundance")+
+  facet_grid(
+  #rows = vars(timepoint),
+    cols = vars(timepoint, exp_group),
+    scales = "free", space = "free" # these options are critically important!
+  )
+
+#Export as PDF
+ggsave(paste("comp_barplot-",sampletype,"-phylum-bycomp-outlines.pdf",sep=""), plot = plot_comp, width = plot_width, height = plot_height, device = "pdf")
+
+###############################################
+# Calculate and plot median compositions per sample group
+###############################################
+
+# Genus level
+
+library(stringr)
+
+# Use the filtered phyloseq object with relative abundanced, created above
+
+# Agglomerate taxa at Genus level 
+ps_genus <- tax_glom(ps, taxrank = "Genus", NArm = FALSE) # Retain NA taxa
+
+# Here, we want to group by exp_group AND timepoint; make a new column for this purpose
+sample_data(ps_genus)$combined <- paste(sample_data(ps_genus)$exp_group, sample_data(ps_genus)$timepoint, sep = "_")
+
+# Extract OTU table and convert to data frame for median calculation
+otu_mat_genus <- as(otu_table(ps_genus), "matrix")
+otu_df_genus <- as.data.frame(t(otu_mat_genus)) # Transpose: samples as rows
+otu_df_genus$sample <- rownames(otu_df_genus)
+sample_df_genus <- as.data.frame(as.matrix(sample_data(ps_genus)))
+sample_df_genus$sample <- rownames(sample_df_genus)
+
+# Merge OTU table with combined column from metadata
+otu_with_meta_genus <- otu_df_genus %>%
+  dplyr::left_join(dplyr::select(sample_df_genus, sample, combined), by = "sample")
+
+# Identify taxon columns (exclude sample and combined)
+taxon_cols_genus <- colnames(otu_with_meta_genus)[!colnames(otu_with_meta_genus) %in% c("sample", "combined")]
+
+# Compute median abundances for each taxon by combined group
+otu_merged_genus <- otu_with_meta_genus %>%
+  dplyr::group_by(combined) %>%
+  dplyr::summarise(dplyr::across(dplyr::all_of(taxon_cols_genus), median, na.rm = TRUE)) %>%
+  as.data.frame()
+
+# Check if merged OTU table is non-empty
+if (nrow(otu_merged_genus) == 0 || ncol(otu_merged_genus) <= 1) {
+  stop("Genus-level merged OTU table is empty! Check group definitions or data.")
+}
+
+# Prepare OTU table for phyloseq object
+rownames(otu_merged_genus) <- otu_merged_genus$combined
+otu_merged_genus <- otu_merged_genus[, -1, drop = FALSE]
+otu_table_merged_genus <- otu_table(t(otu_merged_genus), taxa_are_rows = TRUE)
+
+# Create new sample metadata for merged samples
+sample_data_merged_genus <- data.frame(
+  combined = rownames(otu_merged_genus),
+  exp_group = stringr::str_split_i(rownames(otu_merged_genus), "_", 1),
+  timepoint = stringr::str_split_i(rownames(otu_merged_genus), "_", 2)
+)
+rownames(sample_data_merged_genus) <- sample_data_merged_genus$combined
+sample_data_merged_genus <- sample_data(sample_data_merged_genus[, c("exp_group", "timepoint")])
+
+# Create Genus-level phyloseq object
+ps_merged_genus <- phyloseq(otu_table_merged_genus, sample_data_merged_genus, tax_table(ps_genus))
+
+# Phylum level
+
+# Process Phylum-level data: agglomerate, merge by median, and create phyloseq object
+# Agglomerate taxa at Phylum level
+ps_phylum <- tax_glom(ps, taxrank = "Phylum", NArm = FALSE)
+
+# Create combined column for grouping
+sample_data(ps_phylum)$combined <- paste(sample_data(ps_phylum)$exp_group, sample_data(ps_phylum)$timepoint, sep = "_")
+
+# Extract OTU table and convert to data frame
+otu_mat_phylum <- as(otu_table(ps_phylum), "matrix")
+otu_df_phylum <- as.data.frame(t(otu_mat_phylum))
+otu_df_phylum$sample <- rownames(otu_df_phylum)
+sample_df_phylum <- as.data.frame(as.matrix(sample_data(ps_phylum)))
+sample_df_phylum$sample <- rownames(sample_df_phylum)
+
+# Merge OTU table with combined column
+otu_with_meta_phylum <- otu_df_phylum %>%
+  dplyr::left_join(dplyr::select(sample_df_phylum, sample, combined), by = "sample")
+
+# Identify taxon columns
+taxon_cols_phylum <- colnames(otu_with_meta_phylum)[!colnames(otu_with_meta_phylum) %in% c("sample", "combined")]
+
+# Compute median abundances
+otu_merged_phylum <- otu_with_meta_phylum %>%
+  dplyr::group_by(combined) %>%
+  dplyr::summarise(dplyr::across(dplyr::all_of(taxon_cols_phylum), median, na.rm = TRUE)) %>%
+  as.data.frame()
+
+# Check if merged OTU table is non-empty
+if (nrow(otu_merged_phylum) == 0 || ncol(otu_merged_phylum) <= 1) {
+  stop("Phylum-level merged OTU table is empty! Check group definitions or data.")
+}
+
+# Prepare OTU table for phyloseq object
+rownames(otu_merged_phylum) <- otu_merged_phylum$combined
+otu_merged_phylum <- otu_merged_phylum[, -1, drop = FALSE]
+otu_table_merged_phylum <- otu_table(t(otu_merged_phylum), taxa_are_rows = TRUE)
+
+# Create new sample metadata
+sample_data_merged_phylum <- data.frame(
+  combined = rownames(otu_merged_phylum),
+  exp_group = stringr::str_split_i(rownames(otu_merged_phylum), "_", 1),
+  timepoint = stringr::str_split_i(rownames(otu_merged_phylum), "_", 2)
+)
+rownames(sample_data_merged_phylum) <- sample_data_merged_phylum$combined
+sample_data_merged_phylum <- sample_data(sample_data_merged_phylum[, c("exp_group", "timepoint")])
+
+# Create Phylum-level phyloseq object
+ps_merged_phylum <- phyloseq(otu_table_merged_phylum, sample_data_merged_phylum, tax_table(ps_phylum))
+
+# Plot the medians
+# Note that the relative plot "normalizes" automatically!
+
+# Some settings for a genus level plot
+
+ntaxa <- 20
+plot_width <- 6
+plot_height <- 6
+
+plot_comp_merged <- ps_merged_genus %>%
+  comp_barplot(
+  tax_level = "Genus",
+  #facet_by = "timepoint, exp_group",
+sample_order ="asis",
+  merge_other = FALSE, 
+  n_taxa = ntaxa,
+taxa_sums_order = "descending",
+ label = "exp_group")+
+  labs(y = "relative abundance")+
+  scale_y_reverse()+
+facet_grid(
+    #rows = vars(timepoint),
+    cols = vars(timepoint),
+    scales = "free", space = "free" # these options are critically important!
+  )
+
+#Export as PDF
+ggsave(paste("comp_barplot-merged-MEDIANS-",sampletype,"-genus.pdf",sep=""), plot = plot_comp_merged, width = plot_width, height = plot_height, device = "pdf")
+
+# Settings for phylum level plot
+
+ntaxa <- 10
+plot_width <- 5
+plot_height <- 6
+
+plot_comp_merged <- ps_merged_phylum %>%
+
+  comp_barplot(
+  tax_level = "Phylum",
+  #facet_by = "timepoint, exp_group",
+  sample_order ="asis",
+  merge_other = FALSE, 
+  n_taxa = 10,
+  label = "exp_group")+
+  scale_y_reverse()+
+  facet_grid(
+    #rows = vars(timepoint),
+    cols = vars(timepoint),
+    scales = "free", space = "free" # these options are critically important!
+  )
+
+# Export as PDF
+ggsave(paste("comp_barplot-merged-MEDIANS-",sampletype,"-phylum.pdf",sep=""), plot = plot_comp_merged, width = plot_width, height = plot_height, device = "pdf")
+
+```
+
+#Alpha diversity
+
+```{r}
+# Load phyloseq object from RDS file if needed
+physeq <- readRDS("physeq_pig_feces.rds")
+
+# Settings for removing very rare ASVs
+min_reads <- 1
+min_preva <- 0.05 * nsamples(physeq)
+
+# Remove rare ASVs
+ps <- prune_taxa(rowSums(otu_table(physeq) > min_reads) >= min_preva, physeq)
+
+# Use plot_richness() to extract the alpha diversity data (now using only Shannon)
+richness_plot <- plot_richness(ps, x = "exp_group", measures = "Shannon", color = "exp_group")
+
+# Extract data from plot_richness()
+plot_data <- richness_plot$data  # Get the underlying dataframe
+
+# Convert factors (if needed)
+plot_data$exp_group <- as.factor(plot_data$exp_group)
+plot_data$timepoint <- as.factor(plot_data$timepoint)
+
+# Define function to apply statistical tests per timepoint
+stat_tests <- plot_data %>%
+  group_by(timepoint) %>%
+  rstatix::kruskal_test(value ~ exp_group) %>%  # Kruskal-Wallis test
+  rstatix::adjust_pvalue(method = "bonferroni") %>%  # Adjust for multiple comparisons
+  rstatix::add_significance("p.adj")
+
+# Pairwise Wilcoxon test for each timepoint
+pairwise_tests <- plot_data %>%
+  group_by(timepoint) %>%
+  rstatix::pairwise_wilcox_test(value ~ exp_group, p.adjust.method = "bonferroni")
+
+# Create the violin + boxplot visualization
+p <- ggplot(plot_data, aes(x = exp_group, y = value, fill = exp_group)) +
+  geom_violin(trim = FALSE, alpha = 0.5) +  # Violin plot
+  geom_boxplot(width = 0.2, outlier.shape = NA, alpha = 0.7) +  # Boxplot overlay
+  facet_wrap(~ timepoint) +  # Facet by timepoint
+  stat_compare_means(method = "kruskal.test", label.y = max(plot_data$value) + 0.5) +  # Add Kruskal-Wallis p-value
+  stat_compare_means(comparisons = list(c("C", "P"), c("C", "T"), c("P", "T")), # Experimental group labels in our data
+                     method = "wilcox.test", p.adjust.method = "bonferroni", label = "p.label") +  # Pairwise Wilcoxon
+  theme_minimal() +  # Clean theme
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  # Rotate x-axis labels
+  labs(title = "Shannon Diversity Across Groups and Timepoints",
+       x = "Group",
+       y = "Shannon Diversity") +
+  #scale_fill_brewer(palette = "Set2")  # Set color palette
+   scale_fill_manual(values = c("C" = "#785ef0", 
+                                "P" = "#ffb000", 
+                                "T" = "#fe6100"))
+
+# Print the plot
+print(p)
+ggsave("alpha-shannon-ASV-stats.pdf", p, width =5, height = 6)
+```
+
+#Beta diversity
+```{r}
+
+# Load data from RDS if needed; now using species level
+ps <- readRDS("physeq_pig_feces_SPECIES.rds")
+
+# Look at each timepoint (1-3) separately
+for (i in 1:3) {
+    
+ps_time <- subset_samples(ps, timepoint == i)
+
+# Settings for removing very rare taxa 
+min_reads <- 10
+min_preva <- 0.05 * nsamples(ps_time)
+
+# Remove very rare taxa
+ps_time <- prune_taxa(rowSums(otu_table(ps_time) > min_reads) >= min_preva, ps_time)
+
+#Convert to relative abundances!
+ps_time <- transform_sample_counts(ps_time, function(x) x / sum(x))
+
+# Calculate Bray-Curtis distance
+bray_dist <- phyloseq::distance(ps_time, method = "bray")
+write_rds(bray_dist, paste("bray-dist-timepoint-",i,".rds",sep=""))
+
+bray_matrix <- as.matrix(bray_dist)
+
+write.xlsx(bray_matrix, paste("bray-dist-timepoint-",i,".xlsx",sep=""))
+
+# Convert to a matrix
+as.matrix(bray_dist)[1:5, 1:5]  # View the first 5 rows & columns
+
+ord_nmds <- ordinate(ps_time, method = "NMDS", distance = "bray")
+
+# Plot NMDS with experimental groups
+p1 <- plot_ordination(ps_time, ord_nmds, color = "exp_group") +
+  geom_point(size = 4, shape=19) +
+  theme_minimal() +
+  stat_ellipse() +
+  scale_color_manual(values = c("C" = "#785ef0", 
+                                "P" = "#ffb000", 
+                                "T" = "#fe6100"))+
+  ggtitle("NMDS - Bray-Curtis")
+
+
+ord_pcoa <- ordinate(ps_time, method = "PCoA", distance = "bray")
+
+# Plot PCoA
+p2 <- plot_ordination(ps_time, ord_pcoa, color = "exp_group", type="samples") +
+  geom_point(size = 4) +
+  theme_minimal() +
+  stat_ellipse() +
+  scale_color_manual(values = c("C" = "#785ef0", 
+                                "P" = "#ffb000", 
+                                "T" = "#fe6100"))+
+  ggtitle("PCoA - Bray-Curtis") 
+
+# Arrange plots side by side
+combined_plot <- ggarrange(p1, p2, ncol = 2, labels = c("A", "B"))
+
+# Save as PDF
+ggsave(paste("betaDiv-BRAY-timepoint-",i,".pdf",sep=""), combined_plot, width = 10, height = 5)
+
+# PERMANOVA statistics
+
+# Extract sample data
+meta_data <- as.data.frame(as.matrix(sample_data(ps_time)))
+meta_data$exp_group <- as.factor(meta_data$exp_group)
+meta_data$sex <- as.factor(meta_data$sex)
+meta_data$sow_parity <- as.numeric(meta_data$sow_parity)
+meta_data$sow_bcs_4groups <- as.factor(meta_data$sow_bcs_4groups)
+
+# Ensure variables are factors
+meta_data$exp_group <- 
+  factor(meta_data$exp_group)
+meta_data$sex <- 
+  factor(meta_data$sex)
+meta_data$sow_pregnancy_room <- 
+  factor(meta_data$sow_pregnancy_room)
+meta_data$wean_pen_number <- 
+  factor(meta_data$wean_pen_number)
+meta_data$wean_pen <- 
+  factor(meta_data$wean_pen)
+meta_data$sow <- 
+  factor(meta_data$sow)
+meta_data$farrowing_room <- 
+  factor(meta_data$farrowing_room)
+meta_data$sow_parity <- 
+  factor(meta_data$sow_parity)
+meta_data$parity_groups_23_45_68 <- 
+  factor(meta_data$parity_groups_23_45_68)
+
+# Run PERMANOVA
+set.seed(123)  # For reproducibility
+adonis_results <- adonis2(bray_dist ~exp_group+sex+sow_parity+sow_bcs_4groups+sow_pregnancy_room+farrowing_room, data = meta_data, permutations = 999, by="margin")
+
+beta_disp <- betadisper(bray_dist, meta_data$exp_group)
+betadisper_results <- anova(beta_disp)  # Check if dispersion differs significantly
+betadisper_results
+
+# Boxplot of dispersions
+boxplot(beta_disp, main = "Beta Dispersion - Bray-Curtis")
+
+# Output statistics
+
+sink(paste("beta-diversity-bray-timepoint-",i,".txt",sep=""))
+
+cat("### Adonis2 PERMANOVA ###\n")
+print(adonis_results)
+
+cat("### Beta dispersion test ###\n")
+print(betadisper_results)
+
+cat("\n")
+
+sink()
+}
+```
+
+#Microbiota composition change as volatility (Bastiaanssen et al. 2021: https://doi.org/10.1016/j.psyneuen.2020.105047)
+
+```{r}
+# Install and load volatility library
+# devtools::install_github("thomazbastiaanssen/volatility")
+library(volatility)
+
+# Import data at genus level if needed (here, we import the piglet data)
+ps <- readRDS("ps_pig_feces_genus.rds")
+
+# Set a minimum count threshold (e.g., remove taxa with fewer than 10 total reads)
+min_reads <- 10
+min_preva <- 0.05 * nsamples(ps)  # 5% of samples
+
+# Filter taxa with low total counts & prevalence across all samples
+ps_norare <- prune_taxa(rowSums(otu_table(ps) > min_reads) >= min_preva, ps)
+
+# Convert to proper data formats
+OTU_table = as(otu_table(ps_norare), "matrix")
+meta_data = as(sample_data(ps_norare), "data.frame")
+taxonomy =as(tax_table(ps_norare),"matrix")
+
+# Select the samples to be compared manually
+# For example, piglets from timepoint 1 to timepoint 3, by removing timepoint 2 samples:
+
+OTU_table_1_3 <- as.data.frame(OTU_table) %>%
+  dplyr::select(-c(P2_015:P2_261))
+  
+meta_data_1_3 <- as.data.frame(t(meta_data)) %>%
+  dplyr::select(-c(P2_015:P2_261)) %>%
+  t()
+
+vola_genus_table <- as.data.frame(OTU_table_1_3)
+vola_metadata <- as.data.frame(meta_data_1_3)
+
+# Clean up and calculate
+
+#Include only rows with duplicates (= animals with data from two timepoints)
+tdf <- table(vola_metadata$animal_ID)
+vola_metadata <- vola_metadata[vola_metadata$animal_ID %in% names(tdf)[tdf>1],]
+
+# Remove the single samples from genus table manually
+vola_genus_table <-  vola_genus_table %>%
+  select(-c(P1_141,P1_143,P1_016,P1_031,P1_034,P1_035,P3_221))
+
+# CLR transform
+vola_genus_table <- clr_c(vola_genus_table)
+
+# Compute distance
+vola.dist <- dist(t(vola_genus_table))
+vola_out <- get_pairwise_distance(x = vola.dist, metadata = vola_metadata, g = "animal_ID")
+
+# IMPORTANT!! Review vola_out to verify it compared the right samples!!
+
+sink("volatility-piglets-1-to-3-GENUS-clr.txt")
+
+cat("### Volatility, genus level, clr transform after removal of genera with >10 occurrences in at least 5% of samples ###\n")
+
+kruskal.test(dist~exp_group, data = vola_out)
+
+pairwise.wilcox.test(vola_out$dist, vola_out$exp_group,
+                 p.adjust.method = "BH")
+
+sink()
+
+# Generate plot
+
+vola_out %>%
+  
+  # Pipe into ggplot
+  ggplot() +
+  
+  # Define aesthetics
+  aes(x = exp_group, y = dist, fill = exp_group) + 
+  
+  # Define geoms, boxplots overlayed with data points in this case
+  geom_boxplot(alpha = 1/2)+
+  #geom_point(aes(color=sow_parity, alpha=0.8), size=2, alpha=0.8, shape = 19) +
+    geom_point(aes(alpha=0.8), size=2, alpha=0.8, shape = 19) +
+  
+  # Adjust appearance 
+     theme_minimal()+ 
+    scale_fill_manual(values = c("C" = "#785ef0", 
+                                "P" = "#ffb000", 
+                                "T" = "#fe6100"))+
+   scale_color_viridis(option="turbo")+
+  theme_bw() +
+  xlab("") +
+  ylab("Volatility (Aitchison distance)")
+
+
+ggsave(filename=paste("volatility-piglets-1-to-3-GENUS-clr.pdf",sep=""), device="pdf", width=6, height=15, units="cm")
+
+```
+
+#Differential abundances using Maaslin3
+Covariates selected based on beta diversity analyses
+
+```{r}
+########################
+#PIGLETS
+########################
+
+library(maaslin3)
+
+#Download data if needed
+ps <- readRDS("ps_pig_feces_genus.rds")
+
+# TIMEPOINT 3: covariates SEX-PARITY-BCS
+time_point <- "3"
+
+# Select timepoint 3
+pig_select <- subset_samples(ps,timepoint == time_point)
+
+#Prepare metadata
+
+#Export the metadata as dataframe for Maaslin
+meta_data <- data.frame(sample_data(pig_select))
+
+#convert to factors
+meta_data$exp_group <- 
+  factor(meta_data$exp_group, levels = c('C', 'P', 'T'))
+meta_data$sow_bcs <- 
+  factor(meta_data$sow_bcs)
+meta_data$sow_bcs_4groups <- 
+  factor(meta_data$sow_bcs_4groups)
+meta_data$sex <- 
+  factor(meta_data$sex)
+meta_data$sow_pregnancy_room <- 
+  factor(meta_data$sow_pregnancy_room, levels = c('8', '11'))
+meta_data$wean_pen_number <- 
+  factor(meta_data$wean_pen_number)
+meta_data$wean_pen <- 
+  factor(meta_data$wean_pen)
+meta_data$sow <- 
+  factor(meta_data$sow)
+meta_data$farrowing_room <- 
+  factor(meta_data$farrowing_room)
+meta_data$sow_parity <- 
+  factor(meta_data$sow_parity)
+meta_data$parity_groups_23_45_68 <- 
+  factor(meta_data$parity_groups_23_45_68)
+
+#Find out the smallest exp_group in this subset:
+smallest_group <- min(table(meta_data$exp_group))
+
+#Set minimum prevalence at 80% of the size of the smallest exp_group
+min_preva <- 0.8*smallest_group/nsamples(pig_select)
+
+#Set output folder name
+output_folder <- paste("maaslin3-piglets-",time_point,sep="") 
+
+# Fit models 
+fit_out <- maaslin3(input_data = data.frame(otu_table(pig_select)),
+                    input_metadata = meta_data,
+                    output =  output_folder,
+                    formula = '~exp_group+sex+sow_parity+sow_bcs_4groups+reads',
+                    min_abundance = 0.05,
+                    min_prevalence = 0.1,
+                    augment = TRUE,
+                    standardize = TRUE,
+                    #The relaxed significance threshold just for plotting everything!
+                    max_significance = 1.0,
+                    median_comparison_abundance = FALSE,
+                    median_comparison_prevalence = FALSE,
+                    max_pngs = 300,
+                    cores = 8,
+                    save_models = TRUE)
+                    
+#TIMEPOINT 2: covariates PARITY-BCS-PREGNANCY ROOM-FARROWING ROOM
+time_point <- "2"
+
+# Select timepoint
+pig_select <- subset_samples(ps,timepoint == time_point)
+
+# Prepare metadata
+
+# Export the metadata as dataframe for Maaslin
+meta_data <- data.frame(sample_data(pig_select))
+ 
+# Convert to factors 
+meta_data$exp_group <- 
+  factor(meta_data$exp_group, levels = c('C', 'P', 'T'))
+meta_data$sow_bcs <- 
+  factor(meta_data$sow_bcs)
+meta_data$sow_bcs_4groups <- 
+  factor(meta_data$sow_bcs_4groups)
+meta_data$sex <- 
+  factor(meta_data$sex)
+meta_data$sow_pregnancy_room <- 
+  factor(meta_data$sow_pregnancy_room, levels = c('8', '11'))
+meta_data$wean_pen_number <- 
+  factor(meta_data$wean_pen_number)
+meta_data$wean_pen <- 
+  factor(meta_data$wean_pen)
+meta_data$sow <- 
+  factor(meta_data$sow)
+meta_data$farrowing_room <- 
+  factor(meta_data$farrowing_room)
+meta_data$sow_parity <- 
+  factor(meta_data$sow_parity)
+meta_data$parity_groups_23_45_68 <- 
+  factor(meta_data$parity_groups_23_45_68)
+
+#Find out the smallest exp_group in this subset:
+smallest_group <- min(table(meta_data$exp_group))
+
+#Set minimum prevalence at 80% of the size of the smallest exp_group
+min_preva <- 0.8*smallest_group/nsamples(pig_select)
+
+#Set output folder name
+
+output_folder <- paste("maaslin3-pig",time_point,sep="")
+ 
+# Fit models 
+fit_out <- maaslin3(input_data = data.frame(otu_table(pig_select)),
+                    input_metadata = meta_data,
+                    output =  output_folder,
+                    formula = '~exp_group+sow_parity+sow_bcs_4groups+sow_pregnancy_room+farrowing_room+reads',
+                    min_abundance = 0.01,
+                    min_prevalence = min_preva,
+                    augment = TRUE,
+                    standardize = TRUE,
+                    #The relaxed significance threshold just for plotting everything!
+                    max_significance = 0.2,
+                    median_comparison_abundance = FALSE,
+                    median_comparison_prevalence = FALSE,
+                    max_pngs = 300,
+                    cores = 8,
+                    save_models = TRUE)
+
+#TIMEPOINT 1: Covariatges PARITY-BCS-PREGNANCY ROOM-FARROWING ROOM
+time_point <- "1"
+
+# Select timepoint
+pig_select <- subset_samples(ps,timepoint == time_point)
+
+#Prepare metadata
+
+# Export the metadata as dataframe for Maaslin
+meta_data <- data.frame(sample_data(pig_select))
+ 
+# Convert to factors 
+meta_data$exp_group <- 
+  factor(meta_data$exp_group, levels = c('C', 'P', 'T'))
+meta_data$sow_bcs <- 
+  factor(meta_data$sow_bcs)
+meta_data$sow_bcs_4groups <- 
+  factor(meta_data$sow_bcs_4groups)
+meta_data$sex <- 
+  factor(meta_data$sex)
+meta_data$sow_pregnancy_room <- 
+  factor(meta_data$sow_pregnancy_room, levels = c('8', '11'))
+meta_data$wean_pen_number <- 
+  factor(meta_data$wean_pen_number)
+meta_data$wean_pen <- 
+  factor(meta_data$wean_pen)
+meta_data$sow <- 
+  factor(meta_data$sow)
+meta_data$farrowing_room <- 
+  factor(meta_data$farrowing_room)
+meta_data$sow_parity <- 
+  factor(meta_data$sow_parity)
+meta_data$parity_groups_23_45_68 <- 
+  factor(meta_data$parity_groups_23_45_68)
+
+#Find out the smallest exp_group in this subset:
+smallest_group <- min(table(meta_data$exp_group))
+
+#Set minimum prevalence at 80% of the size of the smallest exp_group
+min_preva <- 0.8*smallest_group/nsamples(pig_select)
+
+#Set output folder name
+
+output_folder <- paste("maaslin3-pig",time_point,sep="")
+ 
+# Fit models 
+fit_out <- maaslin3(input_data = data.frame(otu_table(pig_select)),
+                    input_metadata = meta_data,
+                    output =  output_folder,
+                    formula = '~exp_group+sow_parity+sow_bcs_4groups+sow_pregnancy_room+farrowing_room+reads',
+                    min_abundance = 0.01,
+                    min_prevalence = min_preva,
+                    augment = TRUE,
+                    standardize = TRUE,
+                    #The relaxed threshold just for plotting
+                    max_significance = 0.2,
+                    median_comparison_abundance = FALSE,
+                    median_comparison_prevalence = FALSE,
+                    max_pngs = 300,
+                    cores = 8,
+                    save_models = TRUE)
+                    
+####################
+# SOWS
+####################
+
+#Download data if needed
+
+sampletype <- "sow_fecal"
+ps <- readRDS("ps_sow_feces_GENUS.rds")
+
+#Timepoint by timepoint
+
+for (time_point in 1:2) {
+   
+time_point <- "2"
+
+# Select timepoint
+
+pig_select <- subset_samples(ps,timepoint == time_point)
+
+ 
+# Export the metadata as dataframe for Maaslin
+meta_data <- data.frame(sample_data(pig_select))
+
+# Convert to factors 
+meta_data$exp_group <- 
+  factor(meta_data$exp_group, levels = c('C', 'P', 'T'))
+meta_data$sow_bcs <- 
+  factor(meta_data$sow_bcs)
+meta_data$sow_pregnancy_room <- 
+  factor(meta_data$sow_pregnancy_room, levels = c('8', '11'))
+meta_data$sow <- 
+  factor(meta_data$sow)
+meta_data$sow_parity <- 
+  factor(meta_data$sow_parity)
+  
+meta_data$parity_groups_23_45_68 <- 
+  factor(meta_data$parity_groups_23_45_68)
+
+meta_data$sow_bcs_4groups <- 
+  factor(meta_data$sow_bcs_4groups)
+  
+#Find out the smallest exp_group in this subset:
+smallest_group <- min(table(meta_data$exp_group))
+
+#Set minimum prevalence at 80% of the size of the smallest exp_group
+min_preva <- 0.8*smallest_group/nsamples(pig_select)
+
+#Set output filenames
+
+#For feces:
+output_folder <- paste("maaslin3-",sampletype,"-tp",time_point,sep="")
+
+meta_data <- as.data.frame(meta_data)
+ 
+# Fit models 
+
+fit_out <- maaslin3(input_data = data.frame(otu_table(pig_select)),
+                    input_metadata = as.data.frame(meta_data),
+                    output =  output_folder,
+                    formula = '~exp_group+sow_parity+reads',
+                    min_abundance = 0.001,
+                    min_prevalence = min_preva,
+                    augment = TRUE,
+                    standardize = TRUE,
+                    max_significance = 0.2,
+                    median_comparison_abundance = FALSE,
+                    median_comparison_prevalence = FALSE,
+                    max_pngs = 300,
+                    cores = 8,
+                    save_models = TRUE)
+
+}
+    
+```
+#Phylum level ratios
+
+```{r}
+# Load necessary packages
+library(phyloseq)
+library(microbiome)   # For CLR transformation
+library(ggplot2)
+library(dplyr)
+library(rstatix)      # For pairwise comparisons
+library(writexl)      # For exporting to Excel
+
+physeq <- readRDS("physeq_pig_feces.rds")
+
+# Aggregate to phylum level
+physeq_phylum <- tax_glom(physeq, taxrank = "Phylum")
+
+# Perform CLR transformation using microbiome package
+physeq_clr <- transform(physeq_phylum, "clr")
+
+# Extract OTU table, taxonomy table, and metadata
+otu_table_df <- as.data.frame(otu_table(physeq_clr))  # Make sure it's a data frame
+tax_table_df <- as.data.frame(tax_table(physeq_clr))  # Taxonomy table
+meta_df <- as.data.frame(sample_data(physeq_clr))     # Metadata
+
+# Ensure OTU table has samples as rows (phyloseq stores them as columns by default)
+otu_table_df <- t(otu_table_df)  # Transpose so that samples are rows
+
+# Ensure row names of OTU table match the row names of metadata
+rownames(otu_table_df) <- rownames(meta_df)
+
+# Get the sum of any Firmicutes + Actinobacteriota for each sample
+firmicutes_phyla <- grep("^Firmicutes", tax_table_df$Phylum, value = TRUE)
+selected_phyla <- c(firmicutes_phyla, "Actinobacteriota")
+group_1 <- rowSums(otu_table_df[, tax_table_df$Phylum %in% selected_phyla, drop = FALSE])
+
+# Get the sum of Bacteroidota + Proteobacteria for each sample
+group_2 <- rowSums(otu_table_df[, tax_table_df$Phylum %in% c("Bacteroidota", "Proteobacteria"), drop = FALSE])
+
+# Ensure lengths match before adding to metadata
+if (length(group_1) == nrow(meta_df) & length(group_2) == nrow(meta_df)) {
+  meta_df$ratio <- group_1 / group_2
+} else {
+  stop("Error: Mismatch in number of samples between OTU table and metadata!")
+}
+
+# Create boxplot
+p <- ggplot(meta_df, aes(x = exp_group, y = ratio, fill = exp_group)) +
+  geom_boxplot() +
+  facet_wrap(~timepoint, scales = "free") +
+  theme_minimal() +
+  labs(title = "Phylum ratio",
+       x = "Experimental group",
+       y = "Firmicutes/Actinobacteriota vs Bacteroidota/Proteobacteria ratio") +
+  theme(legend.position = "none")
+
+# Save plot as PDF
+ggsave("phylum_ratio_boxplot.pdf", p, width = 8, height = 6)
+
+# Perform Kruskal-Wallis test for each timepoint
+kruskal_results <- meta_df %>%
+  group_by(timepoint) %>%
+  summarise(
+    p_value = list(kruskal.test(ratio ~ exp_group)$p.value)
+  ) %>%
+  unnest(cols = c(p_value))
+
+# Perform pairwise test for each timepoint
+wilcox_results <- meta_df %>%
+  group_by(timepoint) %>%
+  pairwise_wilcox_test(ratio ~ exp_group, p.adjust.method = "bonferroni")
+
+# Save all statistical results to a single Excel file
+write_xlsx(
+  list(
+    Kruskal_Wallis = kruskal_results,
+    Wilcoxon_Pairwise = wilcox_results
+  ),
+  "phylum_ratio_statistics.xlsx"
+)
+
+
+```
+#LMER analysis
+```{r}
+### Piglet fecal Microbiota
+# --- Libraries ---
+library(phyloseq)
+library(microbiome)
+library(dplyr)
+library(tidyr)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(ggplot2)
+library(patchwork)
+library(readr)
+library(RColorBrewer)
+library(car)  # fallback for Type III ANOVA
+
+# ---------- User parameters ----------
+rds_path <- "ps_pig_feces_genus.rds"
+prevalence_threshold <- 0.25  # keep genera present in >=25% samples and mean abundance >=0.001
+min_non_na <- 6
+ddf_try_order <- c("Kenward-Roger", "Satterthwaite")
+fdr_cutoff <- 0.05
+
+# --- Helper utils ---
+get_interaction_p_from_anova <- function(anova_obj, pattern = "exp_group:timepoint") {
+  if (is.null(anova_obj)) return(NA_real_)
+  rn <- rownames(anova_obj)
+  ridx <- grep(pattern, rn, ignore.case = TRUE)
+  if (length(ridx) == 0) return(NA_real_)
+  cn <- colnames(anova_obj)
+  pcol <- cn[grepl("Pr\\(|Pr\\(>F\\)|p.value|p_value|pval", cn, ignore.case = TRUE)][1]
+  if (is.na(pcol) || is.null(pcol)) {
+    numcols <- which(sapply(anova_obj, is.numeric))
+    if (length(numcols) == 0) return(NA_real_)
+    pcol <- colnames(anova_obj)[numcols[1]]
+  }
+  as.numeric(anova_obj[ridx[1], pcol])
+}
+
+find_p_col <- function(df) {
+  cn <- colnames(df)
+  pcol <- cn[grepl("^p.value$|^p_value$|^pval$|^p$|^p\\.value$", cn, ignore.case = TRUE)]
+  if (length(pcol) == 0) return(NULL)
+  pcol[1]
+}
+
+# --- Step 1: Load data + preprocessing ---
+ps <- readRDS(rds_path)
+message("Loaded RDS: ", rds_path)
+
+# --- Apply only second filter (prevalence >=25% and mean abundance >=0.001) ---
+ps_filtered <- ps %>%
+  filter_taxa(function(x){
+    prevalence <- sum(x>0)/length(x)
+    mean_abundance <- mean(x/sum(x))
+    prevalence >= 0.25 & mean_abundance >= 0.001
+  }, prune = TRUE)
+message("After filter_taxa -> taxa:", ntaxa(ps_filtered), " samples:", nsamples(ps_filtered))
+
+# --- Transform to relative abundance ---
+ps_rel <- microbiome::transform(ps_filtered, "compositional")
+
+# --- Extract OTU and metadata ---
+otu <- as.data.frame(t(otu_table(ps_rel)))
+meta_data <- as(sample_data(ps_rel), "data.frame") %>%
+  filter(!is.na(exp_group), !is.na(timepoint), !is.na(animal_ID)) %>%
+  mutate(
+    exp_group = factor(exp_group, levels=c("C","P","T")),
+    timepoint = factor(timepoint, levels=c("1","2","3"), ordered=TRUE),
+    parity_groups_23_45_68 = as.factor(parity_groups_23_45_68),
+    sow_pregnancy_room = as.factor(sow_pregnancy_room),
+    sow_bcs = as.factor(sow_bcs),
+    animal_ID = factor(animal_ID)
+  )
+
+# Align OTU rows to metadata
+otu <- otu[rownames(meta_data), ]
+message("Samples after metadata filter: ", nrow(meta_data))
+message("Genera available (columns in otu): ", ncol(otu))
+
+# ---------- Step 2: Core LMER loop ----------
+run_lmer_all_groups <- function(otu_df, meta_df, apply_fdr = TRUE, ddf_try_order = c("Kenward-Roger","Satterthwaite")) {
+  ddf_try_order <- match.arg(ddf_try_order, several.ok = TRUE)
+  genera <- colnames(otu_df)
+  message("Testing ", length(genera), " genera ...")
+  
+  # Storage
+  pred_rows <- list()     # predicted means
+  cross_rows <- list()    # cross-sectional contrasts
+  genus_pvals <- list()   # genus-level interaction p-values
+  skipped <- list()
+  
+  for (g in genera) {
+    df <- data.frame(
+      Abundance = otu_df[[g]],
+      exp_group = meta_df$exp_group,
+      timepoint = meta_df$timepoint,
+      parity_groups_23_45_68 = meta_df$parity_groups_23_45_68,
+      sow_pregnancy_room = meta_df$sow_pregnancy_room,
+      sow_bcs = meta_df$sow_bcs,
+      animal_ID = meta_df$animal_ID,
+      stringsAsFactors = FALSE
+    )
+    
+    # Defensive checks
+    if (sum(!is.na(df$Abundance)) < 6) { skipped[[g]] <- "too_few_nonNA"; next }
+    if (length(unique(df$exp_group[!is.na(df$Abundance)])) < 2) { skipped[[g]] <- "not_enough_groups"; next }
+    if (length(unique(df$timepoint[!is.na(df$Abundance)])) < 2) { skipped[[g]] <- "not_enough_timepoints"; next }
+    if (length(unique(df$animal_ID[!is.na(df$Abundance)])) < 2) { skipped[[g]] <- "not_enough_animals"; next }
+    if (var(df$Abundance, na.rm = TRUE) == 0) { skipped[[g]] <- "zero_variance"; next }
+    
+    # Fit LMER
+    fit <- tryCatch({
+      lmer(Abundance ~ exp_group * timepoint +
+             parity_groups_23_45_68 + sow_pregnancy_room + sow_bcs +
+             (1 | animal_ID),
+           data = df,
+           REML = TRUE,
+           control = lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5)))
+    }, error = function(e) e)
+    if (inherits(fit, "error")) { skipped[[g]] <- paste0("model_error: ", fit$message); next }
+    
+    # Predicted means
+    emm_pred <- tryCatch(emmeans(fit, ~ exp_group * timepoint), error = function(e) e)
+    if (inherits(emm_pred, "error")) { skipped[[g]] <- paste0("emmeans_error: ", emm_pred$message); next }
+    pred_df <- as.data.frame(emm_pred) %>%
+      dplyr::rename(estimate = emmean, SE = SE) %>%
+      dplyr::mutate(Genus = g, contrast = paste(exp_group, timepoint, sep = " | "))
+    
+    # ANOVA for interaction p-value
+    p_interaction <- NA_real_
+    anova_ok <- FALSE
+    for (ddf_method in ddf_try_order) {
+      a_try <- tryCatch(lmerTest::anova(fit, type = 3, ddf = ddf_method), error = function(e) NULL)
+      if (!is.null(a_try)) {
+        p_try <- get_interaction_p_from_anova(a_try, pattern = "exp_group:timepoint")
+        if (!is.na(p_try)) { p_interaction <- p_try; anova_ok <- TRUE; break }
+      }
+    }
+    if (!anova_ok) {
+      a2 <- tryCatch(car::Anova(fit, type = "III"), error = function(e) NULL)
+      if (!is.null(a2)) {
+        p_try <- get_interaction_p_from_anova(a2, pattern = "exp_group:timepoint")
+        if (!is.na(p_try)) { p_interaction <- p_try; anova_ok <- TRUE }
+      }
+    }
+    if (!anova_ok) { skipped[[g]] <- "anova_failed"; next }
+    
+    # Save predicted table + p
+    pred_df <- pred_df %>% dplyr::mutate(interaction_p = p_interaction)
+    pred_rows[[g]] <- pred_df
+    genus_pvals[[g]] <- p_interaction
+    
+    # Cross-sectional contrasts
+    cross_contr <- tryCatch({
+      emm_by_time <- emmeans(fit, ~ exp_group | timepoint)
+      my_contr <- contrast(emm_by_time,
+                           method = list("P_vs_C" = c(-1, 1, 0),
+                                         "T_vs_C" = c(-1, 0, 1)),
+                           adjust = "none")
+      as.data.frame(summary(my_contr, infer = TRUE)) %>% dplyr::mutate(Genus = g)
+    }, error = function(e) NULL)
+    
+    if (!is.null(cross_contr) && nrow(cross_contr) > 0) cross_rows[[g]] <- cross_contr
+  }
+  
+  # Combine results
+  results_pred <- dplyr::bind_rows(pred_rows)
+  results_cross <- dplyr::bind_rows(cross_rows)
+  
+  # Genus-level FDR
+  genus_level <- tibble::tibble(Genus = names(genus_pvals), interaction_p = as.numeric(unlist(genus_pvals)))
+  if (nrow(genus_level) > 0 && apply_fdr) {
+    genus_level <- genus_level %>% dplyr::mutate(interaction_fdr = p.adjust(interaction_p, method = "BH"),
+                                                 Significant = !is.na(interaction_fdr) & interaction_fdr < 0.05)
+  } else {
+    genus_level <- genus_level %>% dplyr::mutate(interaction_fdr = NA_real_, Significant = FALSE)
+  }
+  
+  # Attach FDR to predicted rows safely
+  if (nrow(results_pred) > 0) {
+    results_pred <- results_pred %>%
+      dplyr::left_join(genus_level %>% dplyr::select(Genus, interaction_fdr, Significant), by = "Genus")
+    
+    cols_to_keep <- c("Genus", "exp_group", "timepoint", "estimate", "SE", "df",
+                      "contrast", "interaction_p", "interaction_fdr", "Significant")
+    existing_cols <- cols_to_keep[cols_to_keep %in% colnames(results_pred)]
+    results_pred <- results_pred %>% dplyr::select(all_of(existing_cols))
+  }
+  
+  # Process cross-sectional contrasts: FDR across contrasts
+  if (nrow(results_cross) > 0) {
+    pcol <- find_p_col(results_cross)
+    if (!is.null(pcol)) {
+      results_cross <- results_cross %>%
+        dplyr::mutate(p_value = as.numeric(.data[[pcol]])) %>%
+        dplyr::mutate(Contrast_FDR = if (apply_fdr) p.adjust(p_value, method = "BH") else p_value)
+    } else {
+      message("Warning: no p-value column found in cross-sectional contrasts.")
+    }
+  }
+  
+  # Save cross-sectional CSV
+  if (nrow(results_cross) > 0) {
+    readr::write_csv(results_cross, "LMER_piglets-cross_sectional_contrasts.csv")
+    message("Saved LMER_piglets-cross_sectional_contrasts.csv")
+  }
+  
+  # Summary messages
+  message("Genera tested: ", length(genera))
+  if (length(skipped) > 0) {
+    skip_tbl <- table(unlist(skipped))
+    message("Skipped genera summary (reason:count):")
+    print(as.data.frame(skip_tbl))
+  }
+  message("Genera with LMER results (rows in predicted table): ", length(unique(results_pred$Genus)))
+  message("Cross-sectional contrast rows: ", nrow(results_cross))
+  
+  list(predicted = results_pred, cross = results_cross, genus_level = genus_level)
+}
+
+
+# --- Step 3: Run analysis ---
+res_all <- run_lmer_all_groups(otu_df = otu, meta_df = meta_data,
+                               apply_fdr=TRUE, ddf_try_order=ddf_try_order)
+
+# --- Step 4: Save CSVs ---
+if (!is.null(res_all$predicted) && nrow(res_all$predicted)>0) write_csv(res_all$predicted,"lmer_piglets-longitudinal_results.csv")
+if (!is.null(res_all$cross) && nrow(res_all$cross)>0) write_csv(res_all$cross,"lmer_piglets-cross_sectional_contrasts.csv")
+if (!is.null(res_all$genus_level) && nrow(res_all$genus_level)>0) write_csv(res_all$genus_level,"lmer_piglets-longitudinal_genuslevel.csv")
+
+# --- Step 5: Plotting longitudinal results for significant genera ---
+if (!is.null(res_all$predicted) && nrow(res_all$predicted) > 0) {
+  sig_genera <- res_all$genus_level %>%
+    dplyr::filter(Significant) %>%
+    dplyr::pull(Genus)
+  
+  if (length(sig_genera) > 0) {
+    plots <- list()
+    for (g in sig_genera) {
+      df_pred <- res_all$predicted %>% dplyr::filter(Genus == g)
+      if (nrow(df_pred) == 0) next
+      
+      df_pred <- df_pred %>% dplyr::mutate(timepoint = factor(timepoint, levels = levels(meta_data$timepoint)))
+      title_text <- ifelse(unique(df_pred$Significant), paste0(g, " *"), g)
+      fdr_val <- unique(df_pred$interaction_fdr)
+      fdr_label <- ifelse(is.na(fdr_val), "", paste0("FDR (interaction)=", signif(fdr_val, 3)))
+      
+      p <- ggplot(df_pred, aes(x = timepoint, y = estimate, color = exp_group, group = exp_group)) +
+        geom_point(size = 3, position = position_dodge(width = 0.25)) +
+        geom_line(position = position_dodge(width = 0.25), size = 1) +
+        geom_errorbar(aes(ymin = estimate - SE, ymax = estimate + SE),
+                      width = 0.15, position = position_dodge(width = 0.25)) +
+        scale_color_brewer(palette = "Set2") +
+        labs(title = title_text, y = "Predicted relative abundance (emmean ± SE)", x = "Timepoint") +
+        annotate("text", x = 1, y = max(df_pred$estimate + df_pred$SE, na.rm = TRUE) * 1.03,
+                 label = fdr_label, hjust = 0, size = 4, fontface = "italic") +
+        theme_bw() +
+        theme(plot.title = element_text(face = "bold", hjust = 0.5),
+              legend.position = "bottom")
+      plots[[g]] <- p
+    }
+    
+    # --- Save multi-page PDF with 6 plots per page ---
+    total_plots <- length(plots)
+    pages <- ceiling(total_plots / 6)
+    
+    pdf("LMER_piglets-Longitudinal_Significant_Genera.pdf", width = 12, height = 10)
+    for (i in seq_len(pages)) {
+      start_idx <- (i-1)*6 + 1
+      end_idx <- min(i*6, total_plots)
+      patchwork::wrap_plots(plots[start_idx:end_idx], ncol = 2) %>% print()
+    }
+    dev.off()
+    message("Saved multi-page PDF with ", total_plots, " plots (6 per page).")
+  } else {
+    message("No genera passed longitudinal FDR; no plots produced.")
+  }
+} else {
+  message("No predicted results available for plotting.")
+}
+
+
+## Sow microbiotas - assess timepoint only
+
+# --- Libraries ---
+library(phyloseq)
+library(microbiome)
+library(dplyr)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(ggplot2)
+library(patchwork)
+library(readr)
+
+# --- User parameters ---
+rds_path <- "ps_sow_feces_genus.rds"  # your input RDS
+prevalence_threshold <- 0.25        # keep genera present in >=25% of samples
+min_non_na <- 4                     # skip genera with too few data points
+fdr_cutoff <- 0.05
+
+# --- Step 1: Load and preprocess ---
+ps <- readRDS(rds_path)
+message("Loaded: ", rds_path)
+
+# Filter rare taxa
+ps_filtered <- ps %>%
+  filter_taxa(function(x){
+    prevalence <- sum(x > 0)/length(x)
+    mean_abundance <- mean(x/sum(x))
+    prevalence >= prevalence_threshold & mean_abundance >= 0.001
+  }, prune = TRUE)
+message("After filter_taxa -> taxa:", ntaxa(ps_filtered), " samples:", nsamples(ps_filtered))
+
+# Relative abundance
+ps_rel <- microbiome::transform(ps_filtered, "compositional")
+
+# Extract OTU + metadata
+otu <- as.data.frame(t(otu_table(ps_rel)))
+meta_data <- as(sample_data(ps_rel), "data.frame") %>%
+  filter(!is.na(timepoint), !is.na(animal_ID)) %>%
+  mutate(
+    timepoint = factor(timepoint, ordered = TRUE),
+    exp_group = factor(exp_group),
+    parity_groups_23_45_68 = as.factor(parity_groups_23_45_68),
+    sow_bcs = as.factor(sow_bcs),
+    sow_pregnancy_room = as.factor(sow_pregnancy_room),
+    animal_ID = factor(animal_ID)
+  )
+otu <- otu[rownames(meta_data), ]
+
+# Prevalence filter again
+prev_vec <- colMeans(otu > 0)
+keep_genera <- names(prev_vec)[prev_vec >= prevalence_threshold]
+otu <- otu[, keep_genera, drop=FALSE]
+message("Genera kept: ", ncol(otu))
+
+# --- Step 2: Run timepoint-only model ---
+results_rows <- list()
+genus_pvals <- list()
+skipped <- list()
+
+for (g in colnames(otu)) {
+  df <- data.frame(
+    Abundance = otu[[g]],
+    timepoint = meta_data$timepoint,
+    exp_group = meta_data$exp_group,
+    parity_groups_23_45_68 = meta_data$parity_groups_23_45_68,
+    sow_bcs = meta_data$sow_bcs,
+    sow_pregnancy_room = meta_data$sow_pregnancy_room,
+    animal_ID = meta_data$animal_ID
+  )
+  
+  if(sum(!is.na(df$Abundance)) < min_non_na){ skipped[[g]] <- "too_few"; next }
+  if(var(df$Abundance, na.rm=TRUE)==0){ skipped[[g]] <- "zero_variance"; next }
+  
+  # Model: timepoint + covariates + random animal_ID
+  fit <- tryCatch({
+    lmer(Abundance ~ timepoint + exp_group + parity_groups_23_45_68 + sow_bcs + sow_pregnancy_room + (1|animal_ID),
+         data=df, REML=TRUE,
+         control=lmerControl(optimizer="bobyqa", optCtrl=list(maxfun=2e5)))
+  }, error=function(e) e)
+  if(inherits(fit,"error")){ skipped[[g]] <- paste("model_error:", fit$message); next }
+  
+  # Get predicted emmeans
+  # --- Step 2 modification for predicted means ---
+  # Instead of:
+  # emmeans(fit, ~ timepoint)
+   pred_df <- tryCatch({
+    as.data.frame(emmeans(fit, ~ timepoint | exp_group)) %>%
+      rename(estimate=emmean, SE=SE) %>%
+      mutate(Genus=g,
+             contrast=paste("timepoint", timepoint, sep=" | "))
+  }, error=function(e) NULL)
+  
+  if (is.null(pred_df)) next
+  
+  
+  # Get p-value for timepoint effect
+  a1 <- tryCatch(anova(fit, type=3), error=function(e) NULL)
+  p_val <- NA_real_
+  if(!is.null(a1)) {
+    ridx <- grep("timepoint", rownames(a1), ignore.case=TRUE)
+    if(length(ridx)>0) p_val <- as.numeric(a1[ridx,"Pr(>F)"])
+  }
+  
+  pred_df$timepoint_p <- p_val
+  results_rows[[g]] <- pred_df
+  genus_pvals[[g]] <- p_val
+}
+
+# Combine results
+predicted_df <- bind_rows(results_rows)
+genus_level <- tibble::tibble(
+  Genus=names(genus_pvals),
+  timepoint_p=as.numeric(unlist(genus_pvals))
+) %>%
+  mutate(timepoint_fdr = p.adjust(timepoint_p, method="BH"),
+         Significant = !is.na(timepoint_fdr) & timepoint_fdr<fdr_cutoff)
+
+# --- Step 3: Save results ---
+write_csv(predicted_df, "LMER_TimepointOnly_Sow_Predicted.csv")
+write_csv(genus_level, "LMER_TimepointOnly_Sow_Genus.csv")
+
+# --- Step 4: Plot significant genera (6 per page) ---
+sig_genera <- genus_level %>% filter(Significant) %>% pull(Genus)
+
+if(length(sig_genera)>0){
+  plots <- list()
+  for(g in sig_genera){
+    df_pred <- predicted_df %>% filter(Genus==g)
+    if(nrow(df_pred)==0) next
+    
+    p <- ggplot(df_pred, aes(x=timepoint, y=estimate, 
+                             color=exp_group, group=exp_group)) +
+      geom_point(size=3, position=position_dodge(0.25)) +
+      geom_line(position=position_dodge(0.25), size=1) +
+      geom_errorbar(aes(ymin=estimate-SE, ymax=estimate+SE),
+                    width=0.15, position=position_dodge(0.25)) +
+      scale_color_brewer(palette="Set2") +
+      labs(title=g, y="Predicted abundance (emmean ± SE)", x="Timepoint") +
+      theme_bw() +
+      theme(plot.title=element_text(face="bold", hjust=0.5),
+            legend.position="bottom")
+    
+    # append the plot to the list
+    plots[[g]] <- p
+  }
+  
+  if(length(plots) > 0){
+    pdf("LMER_TimepointOnly_Sow_Plots.pdf", width=14, height=10)
+    for(i in seq(1,length(plots),6)){
+      print(wrap_plots(plots[i:min(i+5,length(plots))], ncol=2))
+    }
+    dev.off()
+    message("Saved PDF: LMER_TimepointOnly_Sow_Plots.pdf")
+  }
+} else {
+  message("No significant genera to plot.")
+}
+```
+#Trajectory plots - piglets
+
+This utilizes a pre-prepared Excel table which has these columns:
+GENUS
+CP1 (q value for C vs P at timepoint 1)
+CT1 (q value for C vs T at timepoint 1)
+CP2 (and so on...)
+CT2
+CP3
+CT3
+Interaction (q value for expgroup * time interaction)
+
+```{r}
+# Load required libraries
+library(phyloseq)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(readxl)
+library(RColorBrewer)
+library(gridExtra)
+library(extrafont)
+library(systemfonts)
+
+# Only once, to use custom fonts - may require tweaking for your computer:
+#font_import()
+#fonts()
+loadfonts(device = "pdf")
+
+# Load microbiota data if needed
+ps <- readRDS("ps_pig_feces_GENUS.rds")
+
+# Convert to relative abundances 
+ps <- microbiome::transform(ps, "compositional")
+
+# Read the list of genera to be plotted from excel
+plotted_genera <- read_excel("trajectory-genera.xlsx")
+# Assuming the genera names are in the first column - adjust column name as needed
+genera_list <- plotted_genera[[1]]  # or use plotted_genera$genus_name if column is named
+
+# Read interaction q values if available
+interaction_qvalues <- tryCatch({
+  if("Interaction" %in% names(plotted_genera)) {
+    data.frame(
+      Genus = genera_list,
+      interaction_q = plotted_genera$Interaction,
+      stringsAsFactors = FALSE
+    ) %>%
+    dplyr::filter(!is.na(interaction_q) & interaction_q != "") %>%
+    dplyr::mutate(
+      # Format interaction q value using symbols
+      interaction_text = ifelse(interaction_q < 0.0001, "group:time ****", 
+                               ifelse(interaction_q < 0.001, "group:time ***",
+                                     ifelse(interaction_q < 0.01, "group:time **",
+                                           ifelse(interaction_q < 0.05, "group:time *",
+                                                 ifelse(interaction_q < 0.1, "group:time †", "")))))
+    ) %>%
+    dplyr::filter(interaction_text != "")
+  } else {
+    data.frame(Genus = character(0), interaction_q = numeric(0), interaction_text = character(0))
+  }
+}, error = function(e) {
+  data.frame(Genus = character(0), interaction_q = numeric(0), interaction_text = character(0))
+})
+
+# Read q values from the same Excel file (assuming it's in additional columns or sheets)
+# Try to read q values from the same file or a separate sheet/columns
+tryCatch({
+  # Q values in additional columns of the same sheet
+  q_values_df <- plotted_genera[, !names(plotted_genera) %in% names(plotted_genera)[1]]
+  
+  # Remove Interaction column if it exists
+  if("Interaction" %in% names(q_values_df)) {
+    q_values_df <- q_values_df[, !names(q_values_df) %in% "Interaction"]
+  }
+  
+  # Add genus names as row identifier
+  q_values_df$Genus <- genera_list
+  
+  # Convert to long format for easier handling
+  q_values_long <- q_values_df %>%
+    tidyr::pivot_longer(cols = -Genus, names_to = "comparison", values_to = "q_value") %>%
+    dplyr::filter(!is.na(q_value) & q_value != "") %>%  # Remove empty cells
+    dplyr::mutate(
+      # Extract experimental groups and timepoint from comparison name
+      exp_group1 = substr(comparison, 1, 1),
+      exp_group2 = substr(comparison, 2, 2),
+      timepoint = as.numeric(substr(comparison, 3, 3)),
+      # Format the q value for display using symbols
+      q_text = ifelse(q_value < 0.0001, "****", 
+                     ifelse(q_value < 0.001, "***",
+                           ifelse(q_value < 0.01, "**",
+                                 ifelse(q_value < 0.05, "*",
+                                       ifelse(q_value < 0.1, "†", ""))))),
+      # Create comparison label
+      comparison_label = paste0(exp_group1, "-", exp_group2, " ", q_text)
+    ) %>%
+    dplyr::filter(q_text != "")  # Only keep significant results
+}, error = function(e) {
+  # If q values can't be read, create empty dataframe
+  q_values_long <- data.frame(
+    Genus = character(0),
+    comparison = character(0),
+    q_value = numeric(0),
+    exp_group1 = character(0),
+    exp_group2 = character(0),
+    timepoint = numeric(0),
+    q_text = character(0),
+    comparison_label = character(0)
+  )
+  message("No q values found or error reading q values")
+})
+
+# Convert phyloseq object to data frame
+
+ps_df <- psmelt(ps)
+
+# Filter for selected genera
+ps_filtered <- ps_df %>%
+  dplyr::filter(Genus %in% genera_list)  # Adjust 'Genus' to match your taxonomy column name
+
+# Calculate median and IQR for each genus, experimental group, and timepoint
+summary_df <- ps_filtered %>%
+  dplyr::group_by(Genus, exp_group, timepoint) %>%
+  dplyr::summarise(
+    median = median(Abundance, na.rm = TRUE),
+    q25 = quantile(Abundance, 0.25, na.rm = TRUE),
+    q75 = quantile(Abundance, 0.75, na.rm = TRUE),
+    n = n(),
+    .groups = 'drop'
+  )
+
+# Create trajectory plots for each genus
+plots <- list()
+
+for(g in genera_list) {
+  # Filter data for current genus
+  df <- summary_df %>% dplyr::filter(Genus == g)
+  
+  # Create title text
+  title_text <- paste("Trajectory of", g)
+  
+  # Create FDR label (you can modify this based on your statistical analysis)
+  fdr_label <- ""  # Add your FDR analysis results here if needed
+  
+  # Create the plot
+  p <- ggplot(df, aes(x = timepoint, y = median, color = exp_group, group = exp_group)) +
+    geom_line(position = position_dodge(width = 0.25), size = 0.5, linetype = "dotdash", alpha=0.3) +
+    geom_point(size = 3, position = position_dodge(width = 0.25)) +
+    geom_errorbar(aes(ymin = q25, ymax = q75),
+                  width = 0.15, position = position_dodge(width = 0.25)) +
+    scale_color_manual(values = c("C" = "#785ef0", "P" = "#ffb000", "T" = "#fe6100")) +
+    labs(title = title_text, y = "Relative abundance (median ± IQR) %", x = "Timepoint") +
+    theme_bw() +
+    theme(plot.title = element_text(face = "italic", hjust = 0.5, family = "Arial Narrow"),
+          legend.position = "bottom", strip.text = element_text(face = "italic", size = 10, family = "Arial Narrow"))
+  
+  plots[[g]] <- p
+}
+
+# Create a panel with all plots using facet_wrap
+combined_plot <- summary_df %>%
+  ggplot(aes(x = timepoint, y = median, color = exp_group, group = exp_group)) +
+  geom_line(position = position_dodge(width = 0.25), size = 0.5, linetype="solid", alpha=0.3) +
+  geom_point(size = 2, position = position_dodge(width = 0.25)) +
+  geom_errorbar(aes(ymin = q25, ymax = q75),
+                width = 0.15, position = position_dodge(width = 0.25)) +
+  scale_color_manual(values = c("C" = "#785ef0", "P" = "#ffb000", "T" = "#fe6100")) +
+  labs(y = "Relative abundance (median ± IQR) %", x = "Timepoint") +
+  scale_x_continuous(breaks = c(1, 2, 3)) +
+  scale_y_continuous(labels = function(x) x * 100) +
+  facet_wrap(~ Genus, scales = "free_y", ncol = 5) +  # 5 plots per row
+  theme_bw() +
+  theme(plot.title = element_text(face = "italic", hjust = 0.5, family = "Arial Narrow"),
+        legend.position = "bottom",
+        strip.text = element_text(face = "italic", size = 10, family = "Arial Narrow", margin = margin(t = 2, b = 2)),
+        axis.text = element_text(size = 7, family = "Arial Narrow"),
+        axis.title = element_text(size = 9, family = "Arial Narrow"),
+        legend.text = element_text(size = 8, family = "Arial Narrow"),
+        legend.title = element_text(family = "Arial Narrow"),
+        panel.spacing.x = unit(0.1, "lines"),
+        panel.spacing.y = unit(0.4, "lines"),
+        text = element_text(family = "Arial Narrow"),
+        panel.grid.minor = element_blank(),
+        panel.grid.major = element_blank())
+
+# Add q value annotations if available
+if(nrow(q_values_long) > 0) {
+  # Since we're using scales="free_y", we need to add annotations per facet
+  # Let's try adding them to the original summary_df and use geom_text directly
+  
+  # Merge q_values with summary_df to get per-facet positioning
+  summary_with_annotations <- summary_df %>%
+    dplyr::left_join(
+      q_values_long %>% dplyr::select(Genus, timepoint, comparison_label), 
+      by = c("Genus", "timepoint")
+    ) %>%
+    dplyr::group_by(Genus) %>%
+    dplyr::mutate(
+      # Calculate max for this specific genus
+      genus_max = max(q75, na.rm = TRUE),
+      # Position annotation just above the max for this genus
+      annotation_y = ifelse(!is.na(comparison_label), 
+                           genus_max * 1.1, 
+                           NA)
+    ) %>%
+    dplyr::ungroup() %>%
+    dplyr::filter(!is.na(comparison_label))
+  
+  # Debug: Print sample of data
+  cat("Sample annotation data:\n")
+  print(head(summary_with_annotations[c("Genus", "timepoint", "genus_max", "annotation_y", "comparison_label")]))
+  
+  # Add annotations using the merged data
+  if(nrow(summary_with_annotations) > 0) {
+    # Remove duplicates to avoid multiple identical labels
+    unique_annotations <- summary_with_annotations %>%
+      dplyr::distinct(Genus, timepoint, comparison_label, annotation_y, .keep_all = TRUE)
+    
+    combined_plot <- combined_plot +
+      geom_text(data = unique_annotations,
+                aes(x = timepoint, y = annotation_y, label = comparison_label),
+                inherit.aes = FALSE,
+                size = 3,
+                family = "Arial Narrow",
+                hjust = 0.5,
+                color = "black")
+  }
+}
+
+# Add interaction q values if available (top left corner)
+if(nrow(interaction_qvalues) > 0) {
+  combined_plot <- combined_plot +
+    geom_text(data = interaction_qvalues,
+              aes(x = 1, y = Inf, label = interaction_text),
+              inherit.aes = FALSE,
+              size = 3,
+              family = "Arial Narrow",
+              hjust = 0,
+              vjust = 1.2,
+              color = "black")
+}
+
+# Display the combined plot
+print(combined_plot)
+
+
+# Save the plot as PDF (Vertical A4 format)
+ggsave("genera_trajectory_plots.pdf", combined_plot, 
+       width = 210, height = 200, units = "mm", dpi = 300, device=pdf)
+
+# This may produce a more editable PDF:
+library(Cairo)
+cairo_pdf("genera_trajectory_plots-cairo.pdf", width = 8.27, height = 11.69, family = "Arial")
+print(combined_plot)
+dev.off()
+
+
+```
+
+#Growth associations panel
+
+```{r}
+# Make a compact panel from an Excel plot list, in the original row order.
+# Required Excel columns: timepoint, adg_variable, taxon, abundance_scale,
+# p_glm_wo_treatment (read as text; blank entries are not annotated).
+# New CRAN packages if needed:
+# install.packages(c("readxl", "patchwork", "systemfonts", "showtext", "ragg"))
+
+suppressPackageStartupMessages({
+  library(phyloseq)
+  library(ggplot2)
+  library(scales)
+  library(readxl)
+  library(patchwork)
+  library(systemfonts)
+  library(showtext)
+  library(ragg)
+})
+
+# ------------------------------------------------------------
+# SETTINGS: edit these values
+# ------------------------------------------------------------
+input_file <- "ps_pig_feces_genus.rds"
+plot_list_file <- "growth_plot_list.xlsx"
+excel_sheet <- 1
+n_columns <- 3                         # Number of columns in the panel
+trendline_mode <- "overall"             # "overall", "by_group", "both", "none"
+pseudocount <- 0.0001                   # log2(relative abundance + pseudocount)
+
+output_prefix <- "growth_genus_panel"
+subplot_width_cm <- 7                  # Width allocated to each subplot
+subplot_height_cm <- 5.5                # Height allocated to each subplot
+base_size <- 9
+header_size <- 10                       # Font size of the genus/timepoint title
+header_font <- "Arial Narrow"           # Preferred family; condensed fallback chosen below
+header_top_padding_mm <- 0.45           # Small, shared space above the title text
+header_bottom_padding_mm <- 0.25        # Tight space below the title text
+header_fill <- "grey90"                 # Grey title box, matching the reference
+border_linewidth <- 0.2                 # Hairline frame width in mm
+shared_y_title <- "Post-weaning growth (ADGnursery), kg/day"
+shared_y_title_size <- 10               # Font size of the single panel Y-axis title
+shared_y_title_width_cm <- 0.45         # Compact shared Y-axis title column
+x_padding_fraction <- 0.02             # Small inset to keep edge points inside the frame
+point_size <- 1.2
+show_se <- TRUE                        # Confidence band for the LOESS curve
+loess_span_overall <- 1
+loess_span_by_group <- 2
+save_png <- TRUE                       # Also save a 300-dpi PNG, in addition to PDF
+
+# Excel timepoint values: 3D / 3W / 10W (also accepts 1 / 2 / 3).
+# Excel abundance_scale values: relative / log2.
+# Relative abundances are fractions (0-1): pseudocount 0.0001 = 0.01%.
+# Excel row order is preserved, left to right, then top to bottom.
+# Completely empty rows are ignored. Incomplete or invalid rows cause an error.
+# The shared Y-axis title assumes post-weaning ADG in every Excel row.
+
+stopifnot(
+  length(n_columns) == 1L, is.finite(n_columns),
+  n_columns >= 1, n_columns == as.integer(n_columns),
+  length(pseudocount) == 1L, is.finite(pseudocount), pseudocount > 0,
+  trendline_mode %in% c("overall", "by_group", "both", "none"),
+  subplot_width_cm > 0, subplot_height_cm > 0,
+  loess_span_overall > 0, loess_span_by_group > 0,
+  border_linewidth > 0, shared_y_title_width_cm > 0,
+  header_top_padding_mm >= 0, header_bottom_padding_mm >= 0,
+  x_padding_fraction > 0
+)
+
+# Resolve an installed condensed font and register its files for device-independent text.
+available_fonts <- unique(systemfonts::system_fonts()$family)
+font_candidates <- unique(c(header_font, "Arial Narrow", "Liberation Sans Narrow",
+                            "Nimbus Sans Narrow", "Roboto Condensed",
+                            "DejaVu Sans Condensed"))
+font_matches <- match(tolower(font_candidates), tolower(available_fonts))
+font_matches <- font_matches[!is.na(font_matches)]
+if (!length(font_matches)) {
+  stop("Install Arial Narrow or another condensed font listed in font_candidates.")
+}
+header_font <- available_fonts[font_matches[1]]
+message("Title font: ", header_font)
+match_header_font <- function(italic = FALSE) {
+  if ("match_fonts" %in% getNamespaceExports("systemfonts")) {
+    systemfonts::match_fonts(header_font, italic = italic)$path[1]
+  } else {
+    systemfonts::match_font(header_font, italic = italic)$path
+  }
+}
+sysfonts::font_add("panel_header_font",
+                   regular = match_header_font(FALSE),
+                   italic = match_header_font(TRUE))
+header_font <- "panel_header_font"
+
+# ------------------------------------------------------------
+# READ THE EXCEL LIST AND DATA
+# ------------------------------------------------------------
+specs <- as.data.frame(read_excel(
+  plot_list_file, sheet = excel_sheet, col_types = "text",
+  .name_repair = "minimal"
+), stringsAsFactors = FALSE)
+names(specs) <- trimws(names(specs))
+required <- c("timepoint", "adg_variable", "taxon", "abundance_scale")
+expected_columns <- c(required, "p_glm_wo_treatment")
+if (anyDuplicated(names(specs))) stop("Excel column names must be unique.")
+missing_columns <- setdiff(expected_columns, names(specs))
+if (length(missing_columns)) {
+  stop("Missing Excel columns: ", paste(missing_columns, collapse = ", "))
+}
+specs <- specs[, expected_columns, drop = FALSE]
+if (!nrow(specs)) stop("The Excel list contains no plots.")
+specs[] <- lapply(specs, trimws)
+specs$excel_row <- seq_len(nrow(specs)) + 1L
+is_blank <- as.matrix(specs[expected_columns])
+is_blank <- is.na(is_blank) | is_blank == ""
+specs <- specs[rowSums(is_blank) != length(expected_columns), , drop = FALSE]
+if (!nrow(specs)) stop("The Excel list contains no plots.")
+incomplete <- vapply(seq_len(nrow(specs)), function(i) {
+  any(is.na(specs[i, required]) | specs[i, required] == "")
+}, logical(1))
+if (any(incomplete)) {
+  stop("Incomplete plot settings on Excel row(s): ",
+       paste(specs$excel_row[incomplete], collapse = ", "))
+}
+
+timepoint_codes <- c("3D" = "1", "3W" = "2", "10W" = "3",
+                    "1" = "1", "2" = "2", "3" = "3")
+timepoint_labels <- c("1" = "day 3", "2" = "wk 3", "3" = "wk 10")
+treatment_colours <- c("C" = "#785ef0", "P" = "#ffb000", "T" = "#fe6100")
+
+specs$timepoint <- toupper(specs$timepoint)
+specs$abundance_scale <- tolower(specs$abundance_scale)
+ps <- readRDS(input_file)
+metadata <- data.frame(sample_data(ps))
+if (!all(c("timepoint", "exp_group") %in% names(metadata))) {
+  stop("Sample metadata must contain timepoint and exp_group.")
+}
+otu <- as(otu_table(ps), "matrix")
+if (taxa_are_rows(ps)) otu <- t(otu)
+if (!all(rownames(metadata) %in% rownames(otu))) {
+  stop("Sample IDs in metadata and the abundance table do not match.")
+}
+
+# ------------------------------------------------------------
+# BUILD ONE SUBPLOT
+# ------------------------------------------------------------
+make_subplot <- function(spec, mode) {
+  if (!spec$timepoint %in% names(timepoint_codes)) {
+    stop("timepoint must be 3D, 3W, 10W, 1, 2, or 3.")
+  }
+  if (!spec$abundance_scale %in% c("relative", "log2")) {
+    stop("abundance_scale must be relative or log2.")
+  }
+  if (!spec$taxon %in% colnames(otu)) stop("Unknown taxon: ", spec$taxon)
+  if (!spec$adg_variable %in% names(metadata)) {
+    stop("Unknown growth variable: ", spec$adg_variable)
+  }
+  if (!is.numeric(metadata[[spec$adg_variable]])) {
+    stop("The selected growth variable must be numeric.")
+  }
+  tp_code <- unname(timepoint_codes[spec$timepoint])
+  tp_label <- unname(timepoint_labels[tp_code])
+  selected <- which(as.character(metadata$timepoint) == tp_code)
+  if (!length(selected)) stop("No samples at the selected timepoint.")
+  md <- metadata[selected, , drop = FALSE]
+  counts <- otu[rownames(md), , drop = FALSE]
+  totals <- rowSums(counts)
+  if (any(!is.finite(totals) | totals <= 0) ||
+      any(!is.finite(counts) | counts < 0)) {
+    stop("Selected samples contain invalid counts or zero total abundance.")
+  }
+  # Normalize over ALL genera before extracting the selected genus.
+  d <- data.frame(
+    relative_abundance = as.numeric(counts[, spec$taxon]) / totals,
+    ADG = md[[spec$adg_variable]],
+    exp_group = as.character(md$exp_group)
+  )
+  d <- d[is.finite(d$relative_abundance) & is.finite(d$ADG), , drop = FALSE]
+  if (!nrow(d)) stop("No samples with both abundance and growth data.")
+  if (any(is.na(d$exp_group) | !d$exp_group %in% names(treatment_colours))) {
+    stop("Experimental groups must be C, P, or T.")
+  }
+
+  if (spec$abundance_scale == "log2") {
+    d$x <- log2(d$relative_abundance + pseudocount)
+    x_labels <- label_number()
+  } else {
+    d$x <- d$relative_abundance
+    x_labels <- label_percent()
+  }
+  # Keep p-values as text, retaining supplied comparison signs and precision.
+  header_suffix <- paste0(", ", tp_label)
+  p_label <- spec$p_glm_wo_treatment
+  if (!is.na(p_label) && nzchar(p_label)) {
+    p_text <- if (grepl("^[<>=\u2264\u2265]", p_label)) {
+      paste0("p", p_label)
+    } else {
+      paste0("p=", p_label)
+    }
+    header_suffix <- paste0(header_suffix, " (", p_text, ")")
+  }
+  # Quote the taxon name so underscores remain literal, and italicize only it.
+  header_expression <- bquote(italic(.(spec$taxon)) * .(header_suffix))
+  d$panel_header <- paste(deparse(header_expression, width.cutoff = 500L), collapse = "")
+
+  p <- ggplot(d, aes(x = x, y = ADG)) +
+    geom_point(aes(colour = exp_group), size = point_size, show.legend = FALSE) +
+    scale_colour_manual(values = treatment_colours) +
+    scale_x_continuous(labels = x_labels, breaks = breaks_pretty(n = 4),
+                       expand = expansion(mult = x_padding_fraction)) +
+    scale_y_continuous(breaks = breaks_pretty(n = 4)) +
+    labs(x = NULL, y = NULL) +
+    facet_wrap(vars(panel_header), labeller = label_parsed) +
+    theme_classic(base_size = base_size) +
+    theme(
+      axis.title = element_blank(),
+      axis.line = element_blank(),
+      legend.position = "none",
+      panel.border = element_rect(colour = "black", fill = NA,
+                                  linewidth = border_linewidth),
+      strip.background = element_rect(fill = header_fill, colour = "black",
+                                       linewidth = border_linewidth),
+      strip.text.x = element_text(size = header_size, family = header_font, colour = "black",
+                                  hjust = 0, lineheight = 1.05,
+                                  margin = margin(t = 2, r = 3, b = 2, l = 3)),
+      plot.margin = margin(t = 2, r = 1, b = 2, l = 1),
+      panel.grid = element_blank()
+    )
+
+  # Keep points even if the data cannot support a LOESS curve.
+  enough_for_loess <- function(z) nrow(z) >= 6L && length(unique(z$x)) >= 4L
+  if (mode == "overall") {
+    if (enough_for_loess(d)) {
+      p <- p + geom_smooth(method = "loess", formula = y ~ x,
+                          span = loess_span_overall, se = show_se,
+                          colour = "darkgrey", linewidth = 0.45)
+    } else {
+      warning("Excel row ", spec$excel_row, ": insufficient data for overall LOESS.",
+              call. = FALSE)
+    }
+  } else if (mode == "by_group") {
+    eligible <- vapply(split(d, d$exp_group), enough_for_loess, logical(1))
+    valid_groups <- names(eligible)[eligible]
+    if (any(!eligible)) {
+      warning("Excel row ", spec$excel_row, ": insufficient data for LOESS in ",
+              paste(names(eligible)[!eligible], collapse = ", "), call. = FALSE)
+    }
+    if (length(valid_groups)) {
+      p <- p + geom_smooth(data = d[d$exp_group %in% valid_groups, , drop = FALSE],
+                          aes(colour = exp_group), method = "loess", formula = y ~ x,
+                          span = loess_span_by_group, se = show_se,
+                          linewidth = 0.45, show.legend = FALSE)
+    }
+  }
+  # Use an explicit header grob: plotmath glyph metrics must not change its height.
+  g <- ggplotGrob(p)
+  strip_indices <- which(grepl("^strip-t", g$layout$name))
+  if (!length(strip_indices)) stop("Could not locate the subplot header.")
+  for (j in strip_indices) {
+    title_grob <- grid::textGrob(
+      header_expression, x = grid::unit(1, "mm"), y = grid::unit(0, "mm"),
+      just = c("left", "bottom"),
+      name = "header_text",
+      gp = grid::gpar(fontsize = header_size, fontfamily = header_font, col = "black")
+    )
+    # The final common baseline and header height are set across all titles below.
+    g$grobs[[j]] <- grid::grobTree(
+      grid::rectGrob(gp = grid::gpar(fill = header_fill, col = "black",
+                                    lwd = border_linewidth * 72.27 / 25.4)),
+      title_grob
+    )
+  }
+  g
+}
+
+# ------------------------------------------------------------
+# ASSEMBLE AND SAVE: NO SORTING OR GROUPING OF THE EXCEL ROWS
+# ------------------------------------------------------------
+modes <- if (trendline_mode == "both") c("overall", "by_group") else trendline_mode
+used_columns <- min(as.integer(n_columns), nrow(specs))
+n_rows <- ceiling(nrow(specs) / used_columns)
+
+# One rotated Y-axis title, centred alongside the entire grid of subplots.
+shared_y_label <- grid::textGrob(
+  shared_y_title, rot = 90,
+  gp = grid::gpar(fontsize = shared_y_title_size, col = "black")
+)
+panel_width_cm <- used_columns * subplot_width_cm + shared_y_title_width_cm
+
+build_panel <- function(mode) {
+  # Called only after a real output device and showtext have been opened.
+  plots <- lapply(seq_len(nrow(specs)), function(i) {
+    spec <- specs[i, , drop = FALSE]
+    tryCatch(make_subplot(spec, mode), error = function(e) {
+      stop("Excel row ", spec$excel_row, " (", spec$taxon, "): ",
+           conditionMessage(e), call. = FALSE)
+    })
+  })
+  # Measure every title in the same font, then set ONE baseline and box height.
+  # This keeps underscores from moving individual titles and avoids excess padding.
+  title_grobs <- lapply(plots, function(g) {
+    j <- which(grepl("^strip-t", g$layout$name))[1]
+    g$grobs[[j]]$children[["header_text"]]
+  })
+  max_ascent <- Reduce(grid::unit.pmax, lapply(title_grobs, grid::grobAscent))
+  max_descent <- Reduce(grid::unit.pmax, lapply(title_grobs, grid::grobDescent))
+  common_header_height <- max_ascent + max_descent +
+    grid::unit(header_top_padding_mm + header_bottom_padding_mm, "mm")
+  common_baseline <- max_descent + grid::unit(header_bottom_padding_mm, "mm")
+  plots <- lapply(plots, function(g) {
+    strip_indices <- which(grepl("^strip-t", g$layout$name))
+    g$heights[unique(g$layout$t[strip_indices])] <- common_header_height
+    for (j in strip_indices) {
+      title <- g$grobs[[j]]$children[["header_text"]]
+      title$y <- common_baseline - grid::grobDescent(title)
+      g$grobs[[j]]$children[["header_text"]] <- title
+    }
+    g
+  })
+  # Match the axis/tick-label column widths so the plot frames align across rows.
+  common_widths <- Reduce(grid::unit.pmax, lapply(plots, function(g) g$widths))
+  plots <- lapply(plots, function(g) {
+    g$widths <- common_widths
+    wrap_elements(full = g, clip = FALSE) + theme(plot.margin = margin(0, 0, 0, 0))
+  })
+  panel_body <- wrap_plots(plots, ncol = used_columns, byrow = TRUE)
+  y_title_panel <- wrap_elements(full = shared_y_label, clip = FALSE) +
+    theme(plot.margin = margin(0, 0, 0, 0))
+  panel <- wrap_plots(
+    list(y_title_panel, panel_body),
+    ncol = 2,
+    widths = grid::unit(c(shared_y_title_width_cm, 1), c("cm", "null"))
+  ) + plot_annotation(theme = theme(plot.margin = margin(0, 0, 0, 0)))
+  panel
+}
+
+render_panel <- function(mode, filename, format) {
+  output_device <- NULL
+  devices_before <- grDevices::dev.list()
+  showtext_active <- FALSE
+  on.exit({
+    # Never close the null device or an unrelated device after an opening failure.
+    if (!is.null(output_device) && output_device > 1L &&
+        output_device %in% grDevices::dev.list()) {
+      grDevices::dev.set(output_device)
+      if (showtext_active) try(showtext::showtext_end(), silent = TRUE)
+      grDevices::dev.off(which = output_device)
+    }
+  }, add = TRUE)
+  if (format == "pdf") {
+    grDevices::pdf(filename, width = panel_width_cm / 2.54,
+                   height = n_rows * subplot_height_cm / 2.54,
+                   useDingbats = FALSE, bg = "white")
+  } else {
+    ragg::agg_png(filename, width = panel_width_cm,
+                  height = n_rows * subplot_height_cm,
+                  units = "cm", res = 300, background = "white")
+  }
+  opened_device <- grDevices::dev.cur()
+  if (opened_device <= 1L || opened_device %in% devices_before) {
+    stop("The graphics output device did not open.")
+  }
+  output_device <- opened_device
+  showtext::showtext_opts(dpi = 300)
+  showtext::showtext_begin()
+  showtext_active <- TRUE
+  panel <- build_panel(mode)
+  # Building/measuring the grobs initializes page 1; draw onto that same page.
+  print(panel, newpage = FALSE)
+  invisible(panel)
+}
+
+for (mode in modes) {
+  filename <- paste0(output_prefix, "_", mode)
+  panel <- render_panel(mode, paste0(filename, ".pdf"), "pdf")
+  if (save_png) panel <- render_panel(mode, paste0(filename, ".png"), "png")
+  if (interactive()) {
+    if (grDevices::dev.cur() == 1L) grDevices::dev.new()
+    showtext::showtext_opts(dpi = 96)
+    showtext::showtext_begin()
+    tryCatch(print(panel), finally = showtext::showtext_end())
+  }
+  message("Saved ", filename, ".pdf", if (save_png) " and .png" else "",
+          " (", nrow(specs), " plots, ", used_columns, " columns).")
+}
+
+```
+
+# Genus correlations using SparCCimplementation by Claude & ChatGPT
+```{r}
+# SparCC genus co-abundance associations, separately by timepoint and subset.
+# Requires phyloseq and base R/parallel. Input MUST contain raw integer counts.
+# Save this script as genus_sparcc.R, put ps_pig_feces_genus.rds in the working
+# directory, then run: source("genus_sparcc.R")
+# Numerical libraries are configured for one thread per R worker from within
+# this script, including in RStudio. RhpcBLASctl is used when available to update
+# an already-running R session; new PSOCK workers inherit the thread environment.
+#
+# References: Friedman & Alm (2012), PLoS Comput Biol 8:e1002687;
+# Watts et al. (2019), Bioinformatics 35:1064-1066;
+# Phipson & Smyth (2010), Stat Appl Genet Mol Biol 9:39.
+# Safeguards checked against https://github.com/JCSzamosi/SparCC3/blob/master/SparCC.py
+# This is a custom R implementation, not the FastSpar executable. Unlike the
+# reference's CLR fallback, failed draws are explicitly marked unavailable.
+#
+# Interpretation: all_animals are marginal associations across C/P/T; controls
+# are a sensitivity analysis. Neither analysis adjusts for treatment or litter.
+# P-values assume independent, exchangeable animals within the selected subset.
+# Associations do not establish ecological interactions. No litter model is fit.
+
+## ---------------------------------------------------------------- settings
+input_rds             <- "ps_pig_feces_genus.rds"
+output_folder         <- "genus_sparcc"
+timepoints            <- c("1", "2", "3")
+control_group         <- "C"
+fit_min_prevalence    <- 0.20
+fit_min_present_n     <- 5L    # additional absolute floor for fitting genera
+report_min_prevalence <- 0.70
+min_samples           <- 15L   # exploratory floor, not a guarantee of reliability
+common_fit_genera     <- TRUE  # eligible in BOTH all animals and controls per TP
+sparcc_iterations     <- 20L   # fixed number of Dirichlet draws; no success retries
+exclusion_iterations  <- 10L
+exclusion_threshold   <- 0.1
+variance_floor        <- 1e-4  # applied to nonpositive inferred basis variances
+correlation_tolerance <- 1e-3  # only round tiny final overshoots to +/-1
+min_valid_draw_fraction <- 0.80 # per pair; otherwise coefficient is unavailable
+n_permutations        <- 5000L # 1000 can be used for a development run
+max_failed_null_fraction <- 0.05 # too many unavailable nulls => no p/q for pair
+min_abs_r             <- 0.40
+q_cutoff              <- 0.05
+seed                  <- 20261004L
+detected_cores <- parallel::detectCores(logical = TRUE)
+if (is.na(detected_cores)) detected_cores <- 1L
+# On a cluster, detectCores() may count the entire node, including CPUs outside
+# this job. Respect both SLURM's allocation and the process CPU affinity mask.
+slurm_cores <- suppressWarnings(as.integer(Sys.getenv("SLURM_CPUS_PER_TASK")))
+if (is.na(slurm_cores) || slurm_cores < 1L) {
+  slurm_cores <- suppressWarnings(as.integer(Sys.getenv("SLURM_CPUS_ON_NODE")))
+}
+affinity_cores <- tryCatch(length(parallel::mcaffinity()), error = function(e) 0L)
+core_limits <- c(detected_cores, slurm_cores, affinity_cores)
+available_cores <- min(core_limits[is.finite(core_limits) & core_limits >= 1L])
+n_cores <- max(1L, as.integer(available_cores) - 1L)
+parallel_backend <- if (Sys.info()[["sysname"]] == "Linux" &&
+                        Sys.getenv("RSTUDIO") != "1") "fork" else "psock"
+progress_every <- max(10L, 4L * n_cores) # several replicates per worker per batch
+# Parallel workers each need memory for the count table and temporary matrices.
+# Reduce n_cores above if memory is limiting. Fork workers on Linux avoid R's
+# socket-connection limit; PSOCK is retained for macOS, Windows, and RStudio.
+
+## ---------------------------------------------------------------- SparCC core
+# Limit numerical threads independently of the number of R worker processes.
+# Sys.setenv affects newly launched workers; RhpcBLASctl can also change an
+# already-initialized BLAS/OpenMP runtime in the current RStudio session.
+configure_numeric_threads <- function() {
+  Sys.setenv(OMP_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
+             OPENBLAS_NUM_THREADS = "1", OMP_DISPLAY_AFFINITY = "FALSE")
+  runtime_control <- requireNamespace("RhpcBLASctl", quietly = TRUE)
+  omp_max <- NA_integer_
+  if (runtime_control) {
+    RhpcBLASctl::blas_set_num_threads(1L)
+    RhpcBLASctl::omp_set_num_threads(1L)
+    omp_max <- RhpcBLASctl::omp_get_max_threads()
+  }
+  data.frame(pid = Sys.getpid(), control = if (runtime_control)
+    "environment_and_RhpcBLASctl" else "environment_only",
+    omp_max_threads = omp_max, OMP_NUM_THREADS = Sys.getenv("OMP_NUM_THREADS"),
+    MKL_NUM_THREADS = Sys.getenv("MKL_NUM_THREADS"),
+    OPENBLAS_NUM_THREADS = Sys.getenv("OPENBLAS_NUM_THREADS"),
+    stringsAsFactors = FALSE)
+}
+
+# Error-handled linear solve, with an SVD pseudoinverse for singular systems.
+solve_basis <- function(M, rhs) {
+  ans <- tryCatch(solve(M, rhs), error = function(e) NULL)
+  if (!is.null(ans) && all(is.finite(ans))) {
+    return(list(w = as.numeric(ans), pseudoinverse = FALSE))
+  }
+  s <- svd(M)
+  keep <- s$d > max(dim(M)) * max(s$d) * .Machine$double.eps
+  if (!any(keep)) stop("Basis system has zero numerical rank.")
+  w <- s$v[, keep, drop = FALSE] %*%
+    (crossprod(s$u[, keep, drop = FALSE], rhs) / s$d[keep])
+  # Do not accept a pseudoinverse that cannot satisfy the equations.
+  if (!all(is.finite(w)) ||
+      max(abs(M %*% w - rhs)) > 1e-7 * max(1, max(abs(rhs)))) {
+    stop("Pseudoinverse basis solve has an excessive residual.")
+  }
+  list(w = as.numeric(w), pseudoinverse = TRUE)
+}
+
+# Vectorized row medians, with missing draws sorted to the end of each row.
+# Avoids calling median() thousands of times for each null replicate.
+finite_row_medians <- function(vals, min_valid) {
+  n_valid <- rowSums(is.finite(vals))
+  ok <- which(n_valid >= min_valid)
+  r <- rep(NA_real_, nrow(vals))
+  if (length(ok)) {
+    z <- vals[ok, , drop = FALSE]
+    z[!is.finite(z)] <- NA_real_
+    sorted <- matrix(z[order(row(z), z, na.last = TRUE)],
+                     nrow = length(ok), byrow = TRUE)
+    lo <- (n_valid[ok] + 1L) %/% 2L
+    hi <- n_valid[ok] %/% 2L + 1L
+    r[ok] <- (sorted[cbind(seq_along(ok), lo)] +
+                sorted[cbind(seq_along(ok), hi)]) / 2
+  }
+  list(r = r, n_valid = n_valid)
+}
+
+# One draw returns correlations plus diagnostics, rather than hiding failures.
+sparcc_once <- function(counts, x_iter, threshold, var_floor, cor_tol) {
+  D <- nrow(counts); n <- ncol(counts)
+  C <- matrix(NA_real_, D, D)
+  removed <- rep(FALSE, D)
+  n_pairs <- 0L; n_pinv <- 0L; n_floor <- 0L; n_round <- 0L
+  max_abs <- NA_real_
+  finish <- function(status, detail = "") {
+    if (status != "ok") C[,] <- NA_real_
+    list(correlation = C, diagnostics = data.frame(
+      status = status, detail = detail, excluded_pairs = n_pairs,
+      excluded_components = sum(removed), pseudoinverse_solves = n_pinv,
+      variance_floor_uses = n_floor, rounded_overshoots = n_round,
+      max_abs_final = max_abs, stringsAsFactors = FALSE))
+  }
+  tryCatch({
+    if (D < 4L || n < 2L) stop("Need at least four genera and two samples.")
+    # Independent gamma draws give Dirichlet(counts + 1) fractions. Division by
+    # each sample's gamma sum cancels from log ratios, so it is unnecessary here.
+    L <- log(matrix(rgamma(D * n, shape = as.vector(counts) + 1), D, n))
+    if (any(!is.finite(L))) stop("Non-finite gamma log draw.")
+    L <- L - rowMeans(L)
+    S <- tcrossprod(L) / (n - 1)
+    Tm <- outer(diag(S), diag(S), "+") - 2 * S
+    Tm[Tm < 0 & Tm > -1e-10] <- 0
+    diag(Tm) <- 0
+    M <- matrix(1, D, D); diag(M) <- D - 1
+    # M initially equals (D-2)I + J, so its inverse is known analytically.
+    # Excluding pair i,j subtracts (e_i+e_j)(e_i+e_j)' from M: update its
+    # inverse in O(D^2) via Sherman-Morrison rather than solving in O(D^3).
+    B <- matrix(-1 / (2 * (D - 1) * (D - 2)), D, D)
+    diag(B) <- diag(B) + 1 / (D - 2)
+    Tw <- Tm
+    excluded <- matrix(FALSE, D, D)
+
+    basis_cor <- function() {
+      rhs <- rowSums(Tw)
+      sol <- NULL
+      if (!is.null(B)) {
+        w_fast <- as.numeric(B %*% rhs)
+        # Verify the equations; use the original solver if updates drift.
+        if (all(is.finite(w_fast)) &&
+            max(abs(M %*% w_fast - rhs)) <= 1e-7 * max(1, max(abs(rhs)))) {
+          sol <- list(w = w_fast, pseudoinverse = FALSE)
+        } else {
+          B <<- NULL
+        }
+      }
+      if (is.null(sol)) sol <- solve_basis(M, rhs)
+      n_pinv <<- n_pinv + as.integer(sol$pseudoinverse)
+      w <- sol$w
+      floor_idx <- !removed & w <= 0
+      n_floor <<- n_floor + sum(floor_idx)
+      w[w <= 0] <- var_floor
+      ans <- (outer(w, w, "+") - Tm) / (2 * outer(sqrt(w), sqrt(w)))
+      diag(ans) <- 1
+      ans[removed, ] <- NA_real_; ans[, removed] <- NA_real_
+      ans
+    }
+
+    C <- basis_cor()
+    for (k in seq_len(x_iter)) {
+      # Refine first: an intermediate out-of-range estimate can become valid.
+      A <- abs(C)
+      A[!upper.tri(A) | excluded | !is.finite(A)] <- 0
+      idx <- which.max(A)
+      if (A[idx] <= threshold) break
+      i <- (idx - 1L) %% D + 1L; j <- (idx - 1L) %/% D + 1L
+      M[i, i] <- M[i, i] - 1; M[j, j] <- M[j, j] - 1
+      M[i, j] <- M[i, j] - 1; M[j, i] <- M[j, i] - 1
+      if (!is.null(B)) {
+        u <- B[, i] + B[, j]
+        denominator <- 1 - u[i] - u[j]
+        if (is.finite(denominator) && denominator > 1e-8) {
+          B <- B + tcrossprod(u) / denominator
+        } else {
+          B <- NULL # near-singular update: use solve/SVD safeguards instead
+        }
+      }
+      excluded[i, j] <- excluded[j, i] <- TRUE
+      Tw[i, j] <- Tw[j, i] <- 0
+      n_pairs <- n_pairs + 1L
+      # Reference safeguard: drop components with >= D-3 excluded pairs.
+      new_removed <- !removed & rowSums(excluded) >= D - 3L
+      removed <- removed | new_removed
+      if (sum(!removed) < 4L) return(finish("too_few_components"))
+      if (any(new_removed)) B <- NULL # component removal uses the general solver
+      for (z in which(new_removed)) {
+        Tw[z, ] <- 0; Tw[, z] <- 0
+        M[z, ] <- 0; M[, z] <- 0; M[z, z] <- 1
+      }
+      C <- basis_cor()
+    }
+    active <- !removed
+    active_C <- C[active, active, drop = FALSE]
+    if (any(!is.finite(active_C))) return(finish("nonfinite_correlation"))
+    max_abs <- max(abs(active_C))
+    if (max_abs > 1 + cor_tol) return(finish("out_of_range"))
+    tiny <- is.finite(C) & abs(C) > 1
+    n_round <- sum(tiny & upper.tri(C))
+    C[tiny] <- sign(C[tiny])
+    finish("ok")
+  }, error = function(e) finish("numerical_error", conditionMessage(e)))
+}
+
+# Fixed draws; medians use finite cells only, with a minimum valid-draw count.
+# Removed components can make particular pairs unavailable even in an OK draw.
+sparcc_cells <- function(counts, cells, iterations, x_iter, threshold,
+                         var_floor, cor_tol, valid_fraction, progress = NULL) {
+  vals <- matrix(NA_real_, length(cells), iterations)
+  diagnostics <- vector("list", iterations)
+  for (k in seq_len(iterations)) {
+    est <- sparcc_once(counts, x_iter, threshold, var_floor, cor_tol)
+    vals[, k] <- est$correlation[cells]
+    diagnostics[[k]] <- cbind(draw = k, est$diagnostics)
+    if (!is.null(progress) && (k %% 5L == 0L || k == iterations)) {
+      progress(paste0("observed Dirichlet draws: ", k, "/", iterations))
+    }
+  }
+  med <- finite_row_medians(vals, ceiling(iterations * valid_fraction))
+  list(r = med$r, n_valid = med$n_valid, diagnostics = do.call(rbind, diagnostics))
+}
+
+# Independent genus shuffles, with deterministic per-replicate seeds.
+# Filtering is fixed before shuffling; refiltering would change the test.
+null_replicate <- function(rep_id, counts, cells, base_seed, iterations,
+                           x_iter, threshold, var_floor, cor_tol, valid_fraction) {
+  set.seed(base_seed + rep_id)
+  perm <- counts
+  for (i in seq_len(nrow(counts))) {
+    perm[i, ] <- counts[i, sample.int(ncol(counts))]
+  }
+  est <- sparcc_cells(perm, cells, iterations, x_iter, threshold,
+                      var_floor, cor_tol, valid_fraction)
+  # Only requested cells and compact diagnostics return to the parent process.
+  list(r = est$r, diagnostics = cbind(replicate = rep_id, est$diagnostics))
+}
+
+eligible_genera <- function(x, prevalence_floor, present_floor) {
+  rowMeans(x > 0) >= prevalence_floor & rowSums(x > 0) >= present_floor &
+    apply(x, 1, function(z) length(unique(z)) > 1L)
+}
+
+## ---------------------------------------------------------------- execution
+run_sparcc <- function() {
+  dir.create(output_folder, showWarnings = FALSE, recursive = TRUE)
+  log_file <- file.path(output_folder, "progress.log")
+  writeLines(character(), log_file)
+  report_progress <- function(txt) {
+    line <- paste(format(Sys.time(), "%Y-%m-%d %H:%M:%S"), txt, sep = " | ")
+    # Standard output is normally the SLURM --output file. Errors and warnings
+    # still use stderr. Flush stdout so short reports are visible promptly.
+    cat(line, "\n")
+    flush(stdout())
+    cat(line, "\n", file = log_file, append = TRUE)
+    flush.console()
+  }
+  report_progress("Script started; configuring one numerical thread per R process.")
+  master_threads <- configure_numeric_threads()
+  master_threads$process <- "master"
+  write.csv(master_threads, file.path(output_folder, "numerical_threads.csv"),
+             row.names = FALSE, na = "")
+  report_progress(paste0("Master numerical thread control: ", master_threads$control,
+                        "; loading phyloseq."))
+  if (!requireNamespace("phyloseq", quietly = TRUE)) stop("Install phyloseq first.")
+  thread_env <- Sys.getenv(c("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"),
+                          unset = "unset")
+  report_progress(paste0("Numerical thread environment: ",
+                        paste(names(thread_env), thread_env, sep = "=", collapse = "; ")))
+  int_pos <- function(x) length(x) == 1L && is.finite(x) && x >= 1 && x == round(x)
+  stopifnot(all(vapply(list(fit_min_present_n, min_samples, sparcc_iterations,
+    n_permutations, n_cores, progress_every), int_pos, logical(1))),
+    exclusion_iterations >= 0, exclusion_iterations == round(exclusion_iterations),
+    fit_min_prevalence >= 0, fit_min_prevalence <= report_min_prevalence,
+    report_min_prevalence <= 1, exclusion_threshold > 0, exclusion_threshold < 1,
+    variance_floor > 0, correlation_tolerance >= 0,
+    min_valid_draw_fraction > 0, min_valid_draw_fraction <= 1,
+    max_failed_null_fraction >= 0, max_failed_null_fraction < 1,
+    min_abs_r >= 0, min_abs_r <= 1, q_cutoff > 0, q_cutoff < 1,
+    int_pos(seed), length(timepoints) > 0, !anyDuplicated(timepoints),
+    parallel_backend %in% c("fork", "psock"),
+    seed + 2 * length(timepoints) * 1e6 + n_permutations < .Machine$integer.max)
+  if (parallel_backend == "fork" && .Platform$OS.type == "windows") {
+    stop("Fork workers are unavailable on Windows; set parallel_backend = 'psock'.")
+  }
+  report_progress(paste0("Reading input: ", input_rds))
+  ps <- readRDS(input_rds)
+  abund <- as(phyloseq::otu_table(ps), "matrix")
+  if (!phyloseq::taxa_are_rows(ps)) abund <- t(abund)
+  meta <- data.frame(phyloseq::sample_data(ps), check.names = FALSE)
+  if (is.null(colnames(abund)) || is.null(rownames(abund)) ||
+      anyDuplicated(colnames(abund)) || anyDuplicated(rownames(abund)) ||
+      !all(colnames(abund) %in% rownames(meta))) {
+    stop("Counts need unique genus/sample labels matching sample metadata.")
+  }
+  meta <- meta[colnames(abund), , drop = FALSE]
+  if (!all(c("timepoint", "exp_group") %in% names(meta))) {
+    stop("Metadata must contain timepoint and exp_group.")
+  }
+  if (anyNA(meta$timepoint) || anyNA(meta$exp_group) ||
+      any(!is.finite(abund)) || any(abund < 0) || any(colSums(abund) <= 0)) {
+    stop("Missing metadata, invalid counts, or empty sample(s).")
+  }
+  if (any(abund != round(abund)) || all(colSums(abund) <= 1)) {
+    stop("Input must contain raw integer read counts, not relative abundances.")
+  }
+  # Leave spare connections for socket startup, logging, and other R activity.
+  # Use the historical 128 limit conservatively, also on newer R versions.
+  if (parallel_backend == "psock" && n_cores > 1L) {
+    socket_capacity <- 128L - nrow(showConnections(all = TRUE)) - 5L
+    if (socket_capacity < 1L) {
+      stop("No spare R connections for workers. Restart R and rerun this script.")
+    }
+    if (n_cores > socket_capacity) {
+      warning("Reducing PSOCK workers from ", n_cores, " to ", socket_capacity,
+              " to stay within R's connection limit. Linux batch jobs can use fork workers.")
+      n_cores <- socket_capacity
+    }
+  }
+  report_progress(paste0("Starting; ", n_cores, " worker(s); backend ", parallel_backend,
+                        "; ", n_permutations,
+                        " permutations per eligible subset."))
+  settings <- c("input_rds", "timepoints", "control_group", "fit_min_prevalence",
+    "fit_min_present_n", "report_min_prevalence", "min_samples", "common_fit_genera",
+    "sparcc_iterations", "exclusion_iterations", "exclusion_threshold",
+    "variance_floor", "correlation_tolerance", "min_valid_draw_fraction",
+    "n_permutations", "max_failed_null_fraction", "min_abs_r", "q_cutoff", "seed",
+    "detected_cores", "slurm_cores", "affinity_cores", "available_cores",
+    "n_cores", "parallel_backend", "progress_every")
+  writeLines(vapply(settings, function(s) paste(s, paste(get(s), collapse = ", "),
+                                             sep = " = "), character(1)),
+             file.path(output_folder, "settings.txt"))
+  capture.output(sessionInfo(), file = file.path(output_folder, "sessionInfo.txt"))
+
+  cl <- NULL
+  # Register cleanup before creating workers, including on error/interruption.
+  on.exit(if (!is.null(cl)) parallel::stopCluster(cl), add = TRUE)
+  if (n_cores > 1L && parallel_backend == "psock") {
+    report_progress(paste0("Creating ", n_cores, " socket workers."))
+    cl <- parallel::makePSOCKcluster(n_cores)
+    parallel::clusterExport(cl, c("configure_numeric_threads", "solve_basis", "finite_row_medians", "sparcc_once", "sparcc_cells",
+                                   "null_replicate"), envir = environment(sparcc_once))
+    worker_threads <- do.call(rbind, parallel::clusterCall(cl, configure_numeric_threads))
+    worker_threads$process <- paste0("worker_", seq_len(nrow(worker_threads)))
+    write.csv(rbind(master_threads, worker_threads),
+               file.path(output_folder, "numerical_threads.csv"), row.names = FALSE, na = "")
+    report_progress("Socket workers ready; one numerical thread requested in each worker.")
+  }
+  all_results <- list(); subset_diagnostics <- list(); subset_id <- 0L
+  for (tp in timepoints) {
+    tp_use <- as.character(meta$timepoint) == tp
+    ctrl_use <- tp_use & as.character(meta$exp_group) == control_group
+    fit_all <- eligible_genera(abund[, tp_use, drop = FALSE],
+                               fit_min_prevalence, fit_min_present_n)
+    # If controls are too small to analyze, do not filter the full cohort by them.
+    shared <- common_fit_genera && sum(ctrl_use) >= min_samples
+    fit_keep <- fit_all
+    if (shared) {
+      fit_keep <- fit_all & eligible_genera(abund[, ctrl_use, drop = FALSE],
+                                            fit_min_prevalence, fit_min_present_n)
+    }
+    for (subset_name in c("all_animals", "controls")) {
+      subset_id <- subset_id + 1L
+      label <- paste0("P", tp, " / ", subset_name)
+      use <- if (subset_name == "controls") ctrl_use else tp_use
+      x0 <- abund[, use, drop = FALSE]; n <- ncol(x0)
+      file_stem <- file.path(output_folder, paste0("P", tp, "_", subset_name))
+      diag_row <- data.frame(timepoint = tp, subset = subset_name, n = n,
+        common_fit_used = shared, n_genera_fit = NA_integer_, n_pairs = NA_integer_,
+        observed_failed_draws = NA_integer_, observed_unavailable_pairs = NA_integer_,
+        null_failed_draws = NA_integer_, untestable_pairs = NA_integer_,
+        status = "", stringsAsFactors = FALSE)
+      record_status <- function(status) {
+        diag_row$status <- status
+        subset_diagnostics[[paste(tp, subset_name, sep = "_")]] <<- diag_row
+        write.csv(do.call(rbind, subset_diagnostics),
+                  file.path(output_folder, "subset_diagnostics.csv"), row.names = FALSE)
+        report_progress(paste0(label, ": ", status))
+      }
+      if (n < min_samples) {
+        record_status(paste0("skipped: ", n, " samples < ", min_samples)); next
+      }
+      if (n < 20L) warning(label, ": only ", n, " samples; treat as exploratory.")
+      keep <- if (shared || subset_name == "all_animals") fit_keep else
+        eligible_genera(x0, fit_min_prevalence, fit_min_present_n)
+      x <- x0[keep, , drop = FALSE]; D <- nrow(x)
+      diag_row$n_genera_fit <- D
+      if (D < 4L) { record_status("skipped: fewer than four eligible genera"); next }
+      if (D < 20L) warning(label, ": only ", D, " genera; SparCC assumes many components.")
+      prevalence <- rowMeans(x > 0)
+      report <- which(prevalence >= report_min_prevalence)
+      if (length(report) < 2L) {
+        record_status("skipped: fewer than two reportable genera"); next
+      }
+      pairs <- t(combn(report, 2))
+      cells <- (pairs[, 2] - 1L) * D + pairs[, 1]
+      diag_row$n_pairs <- nrow(pairs)
+      report_progress(paste0(label, ": ", n, " samples; ", D, " fit genera; ",
+                            length(report), " report genera; ", nrow(pairs), " pairs."))
+      write.csv(data.frame(genus = rownames(x), present_n = rowSums(x > 0),
+                            prevalence = prevalence, reportable = seq_len(D) %in% report),
+                 paste0(file_stem, "_genera.csv"), row.names = FALSE)
+      base_seed <- seed + subset_id * 1e6
+      set.seed(base_seed)
+      obs <- sparcc_cells(x, seq_len(D * D), sparcc_iterations,
+        exclusion_iterations, exclusion_threshold, variance_floor,
+        correlation_tolerance, min_valid_draw_fraction,
+        progress = function(txt) report_progress(paste(label, txt, sep = ": ")))
+      r_full <- matrix(obs$r, D, D, dimnames = list(rownames(x), rownames(x)))
+      r_obs <- r_full[cells]
+      valid_obs <- obs$n_valid[cells]
+      write.csv(r_full, paste0(file_stem, "_sparcc_matrix_all_fit_genera.csv"))
+      write.csv(obs$diagnostics, paste0(file_stem, "_observed_draw_diagnostics.csv"),
+                 row.names = FALSE)
+      diag_row$observed_failed_draws <- sum(obs$diagnostics$status != "ok")
+      diag_row$observed_unavailable_pairs <- sum(!is.finite(r_obs))
+      if (diag_row$observed_failed_draws > 0L) {
+        warning(label, ": ", diag_row$observed_failed_draws, "/", sparcc_iterations,
+                " observed draws failed; inspect diagnostics.")
+      }
+      if (!any(is.finite(r_obs))) {
+        record_status("failed: no reportable pair has enough valid observed draws"); next
+      }
+
+      args <- list(counts = x, cells = cells, base_seed = base_seed,
+        iterations = sparcc_iterations, x_iter = exclusion_iterations,
+        threshold = exclusion_threshold, var_floor = variance_floor,
+        cor_tol = correlation_tolerance, valid_fraction = min_valid_draw_fraction)
+      # Stream batches: keep exceedance counts instead of a large null matrix.
+      b <- integer(length(cells)); n_valid_null <- integer(length(cells))
+      null_diagnostics <- list(); progress_rows <- list()
+      t0 <- Sys.time(); tol <- sqrt(.Machine$double.eps)
+      for (start in seq.int(1L, n_permutations, by = progress_every)) {
+        reps <- seq.int(start, min(n_permutations, start + progress_every - 1L))
+        report_progress(paste0(label, ": starting permutation batch ", min(reps),
+                              "-", max(reps), "/", n_permutations,
+                              "; next completion report after this batch finishes."))
+        batch <- if (n_cores == 1L) {
+          do.call(lapply, c(list(X = reps, FUN = null_replicate), args))
+        } else if (parallel_backend == "fork") {
+          # Each replicate explicitly seeds itself, so no backend RNG reseeding
+          # is needed. Prescheduling forks at most n_cores processes per batch.
+          do.call(parallel::mclapply,
+                  c(list(X = reps, FUN = null_replicate,
+                         mc.cores = min(n_cores, length(reps)),
+                         mc.preschedule = TRUE, mc.set.seed = FALSE), args))
+        } else {
+          do.call(parallel::parLapplyLB,
+                  c(list(cl = cl, X = reps, fun = null_replicate), args))
+        }
+        failed_worker <- vapply(batch, function(z) is.null(z) ||
+          inherits(z, "try-error") || !is.list(z) || is.null(z$r) ||
+          length(z$r) != length(cells), logical(1))
+        if (any(failed_worker)) {
+          stop("Parallel worker failed in ", label, ". No partial batch was used. ",
+               "Check job memory/process limits and reduce n_cores if needed.")
+        }
+        vals <- do.call(rbind, lapply(batch, function(z) z$r))
+        finite <- is.finite(vals)
+        n_valid_null <- n_valid_null + colSums(finite)
+        exceed <- abs(vals) >= rep(abs(r_obs), each = nrow(vals)) - tol
+        # Unavailable null estimates count as exceedances: never silently drop
+        # them or shrink the denominator to make p-values more optimistic.
+        exceed[!finite] <- TRUE
+        exceed[is.na(exceed)] <- TRUE
+        b <- b + colSums(exceed)
+        null_diagnostics[[length(null_diagnostics) + 1L]] <-
+          do.call(rbind, lapply(batch, function(z) z$diagnostics))
+        done <- max(reps)
+        elapsed <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+        eta <- elapsed * (n_permutations - done) / done
+        progress_rows[[length(progress_rows) + 1L]] <- data.frame(
+          completed = done, requested = n_permutations, elapsed_minutes = elapsed,
+          estimated_remaining_minutes = eta,
+          unavailable_pair_null_estimates = sum(done - n_valid_null))
+        write.csv(do.call(rbind, progress_rows),
+                   paste0(file_stem, "_permutation_progress.csv"), row.names = FALSE)
+        report_progress(sprintf(
+          "%s: permutations %d/%d (%.1f%%); elapsed %.1f min; remaining ~%.1f min; unavailable pair-null estimates %d",
+          label, done, n_permutations, 100 * done / n_permutations, elapsed, eta,
+          sum(done - n_valid_null)))
+      }
+      nd <- do.call(rbind, null_diagnostics)
+      write.csv(nd, paste0(file_stem, "_null_draw_diagnostics.csv"), row.names = FALSE)
+      null_failed_fraction <- (n_permutations - n_valid_null) / n_permutations
+      p <- (b + 1) / (n_permutations + 1)
+      testable <- is.finite(r_obs) & null_failed_fraction <= max_failed_null_fraction
+      p[!testable] <- NA_real_
+      res <- data.frame(timepoint = tp, subset = subset_name,
+        genus1 = rownames(x)[pairs[, 1]], genus2 = rownames(x)[pairs[, 2]], n = n,
+        prevalence1 = prevalence[pairs[, 1]], prevalence2 = prevalence[pairs[, 2]],
+        n_genera_fit = D, common_fit_used = shared, r_sparcc = r_obs,
+        valid_observed_draws = valid_obs, valid_null_replicates = n_valid_null,
+        failed_null_fraction = null_failed_fraction, p = p, row.names = NULL)
+      # Family = all reportable pairs in each timepoint/subset, including failed
+      # pairs in its size. No effect-size filtering is done before BH correction.
+      res$q <- p.adjust(res$p, method = "BH", n = nrow(res))
+      res$status <- ifelse(!is.finite(r_obs), "insufficient_observed_draws",
+        ifelse(!testable, "too_many_failed_nulls",
+          ifelse(null_failed_fraction > 0, "ok_conservative_null_failures", "ok")))
+      res <- res[order(res$q, -abs(res$r_sparcc), na.last = TRUE), ]
+      write.csv(res, paste0(file_stem, ".csv"), row.names = FALSE, na = "")
+      all_results[[paste(tp, subset_name, sep = "_")]] <- res
+      diag_row$null_failed_draws <- sum(nd$status != "ok")
+      diag_row$untestable_pairs <- sum(!testable)
+      n_strong <- sum(res$q < q_cutoff & abs(res$r_sparcc) >= min_abs_r, na.rm = TRUE)
+      record_status(paste0("completed: ", n_strong, " supported strong associations; ",
+                           sum(!testable), " untestable pairs"))
+    }
+  }
+  if (!length(all_results)) {
+    stop("No analyzable subsets completed. Inspect subset_diagnostics.csv and progress.log.")
+  }
+  results <- do.call(rbind, all_results); rownames(results) <- NULL
+  strong <- subset(results, !is.na(q) & q < q_cutoff & abs(r_sparcc) >= min_abs_r)
+  write.csv(results, file.path(output_folder, "all_correlations.csv"),
+             row.names = FALSE, na = "")
+  write.csv(strong, file.path(output_folder, "significant_strong_correlations.csv"),
+             row.names = FALSE, na = "")
+  report_progress(paste0("Finished: ", nrow(results), " candidate pairs; ",
+                        nrow(strong), " supported strong associations. Outputs: ",
+                        normalizePath(output_folder)))
+  print(head(strong, 20))
+  invisible(list(results = results, strong = strong))
+}
+
+sparcc_output <- run_sparcc()
+# To inspect a genus, for example:
+# subset(sparcc_output$results, genus1 == "Veillonella_A" | genus2 == "Veillonella_A")
+
+```
+
+#Heatmaps of SparCC results
+```{r}
+# SparCC heatmaps: original filters/order plus one zoomable three-panel PDF.
+# TP1 + TP2 above TP3; every cell has identical physical dimensions.
+# Every genus name is included on both axes. Page size grows to fit.
+# Headers and the single shared criteria block remain readable when fitted to A4.
+# No target-taxon lists or cluster cuts are introduced.
+# Once per R installation: install.packages(c("readxl", "ggplot2"))
+# Edit SETTINGS below, then source this file in R/RStudio.
+
+# ------------------------- SETTINGS -------------------------
+xlsx_file <- "sparcc-results-sort-by-r.xlsx"  # Full path is also accepted.
+timepoints <- 1:3
+
+q_all <- 0.05
+q_controls <- 0.10
+r_all <- 0.40                         # Strict |r| > threshold.
+r_controls <- 0.40
+require_same_direction <- TRUE
+
+# "shared_cluster" uses one ordering derived from all selected timepoints.
+# "alphabetical" also provides a consistent ordering across timepoints.
+order_mode <- "shared_cluster"
+shared_axes <- FALSE                  # TRUE: use the union of retained taxa.
+show_values <- "auto"                 # "auto", "always", or "never".
+value_labels_max_taxa <- 40L
+axis_text_size <- 8                   # Points.
+cell_size_inches <- 0.16
+png_dpi <- 150
+save_pdf <- TRUE
+save_png <- TRUE
+negative_colour <- "#2166AC"
+zero_colour <- "#FFFFFF"
+positive_colour <- "#D6604D"
+
+# Sensitivity analysis: apply each shared |r| cutoff to BOTH subsets.
+r_grid <- sort(unique(c(seq(0.40, 0.90, by = 0.05), r_all, r_controls)))
+
+# Leave NULL to create a folder named for the selected filters.
+output_dir <- NULL
+
+# Zoomable supplementary figure. grid is included in base R.
+save_combined_heatmap <- TRUE
+save_individual_heatmaps <- TRUE      # Also retain the original separate plots.
+combined_cell_size_mm <- 2.8          # Same square cell size in all panels.
+combined_axis_text_size_pt <- 7       # Taxon names; fits within 2.8-mm cells.
+figure_width_mm <- NULL              # NULL: automatically fit all labels/panels.
+figure_height_mm <- NULL             # NULL: automatically fit all labels/panels.
+figure_margin_mm <- 6
+panel_gap_x_mm <- 12
+panel_gap_y_mm <- 12
+panel_header_mm <- 12
+figure_footer_mm <- 25
+axis_label_gap_mm <- 1.5
+label_outer_padding_mm <- 2
+minimum_matrix_slot_mm <- 54          # Space for titles in small/empty panels.
+combined_font_family <- "Helvetica"
+combined_title_size_pt <- 11
+combined_count_size_pt <- 9
+combined_note_size_pt <- 8
+
+# Target text sizes AFTER the entire combined figure is fitted onto A4.
+# Automatic scaling also reserves enough space for the larger text.
+scale_headers_for_a4 <- TRUE
+a4_printable_width_mm <- 190          # A4 portrait, with 10-mm margins.
+a4_printable_height_mm <- 277
+combined_title_print_pt <- 11
+combined_count_print_pt <- 8
+combined_note_print_pt <- 8
+# This describes the upstream reporting rule; it does not refit SparCC or
+# add a new prevalence filter to this plotting script.
+original_genus_inclusion_text <-
+  "Reported genera: prevalence >=70% in each subset at each timepoint."
+
+save_combined_png <- FALSE            # Large vector PDF is the primary output.
+combined_png_dpi <- 100              # Used only if save_combined_png=TRUE.
+timepoint_labels <- c("Timepoint 1 (3D)", "Timepoint 2 (3W)", "Timepoint 3 (10W)")
+# With shared_axes=FALSE, each panel contains only its own retained taxa.
+# With shared_axes=TRUE, every panel uses the same union and has equal areas.
+# ------------------------------------------------------------
+
+needed <- c("readxl", "ggplot2")
+missing_packages <- needed[!vapply(needed, requireNamespace, logical(1),
+                                  quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Install missing packages first: install.packages(c(",
+       paste(sprintf('"%s"', missing_packages), collapse = ", "), "))")
+}
+if (!file.exists(xlsx_file)) stop("Excel file not found: ", xlsx_file)
+check_cutoff <- function(x, name) {
+  if (!is.numeric(x) || length(x) != 1L || !is.finite(x) || x < 0 || x > 1)
+    stop(name, " must be one finite number between 0 and 1.")
+}
+for (nm in c("q_all", "q_controls", "r_all", "r_controls"))
+  check_cutoff(get(nm), nm)
+if (!is.logical(require_same_direction) || length(require_same_direction) != 1L ||
+    is.na(require_same_direction)) stop("require_same_direction must be TRUE/FALSE.")
+if (!is.logical(shared_axes) || length(shared_axes) != 1L || is.na(shared_axes))
+  stop("shared_axes must be TRUE/FALSE.")
+for (nm in c("save_combined_heatmap", "save_individual_heatmaps", "save_pdf", "save_png",
+             "save_combined_png", "scale_headers_for_a4")) {
+  if (!is.logical(get(nm)) || length(get(nm)) != 1L || is.na(get(nm)))
+    stop(nm, " must be TRUE/FALSE.")
+}
+for (nm in c("combined_cell_size_mm", "combined_axis_text_size_pt", "combined_png_dpi",
+             "panel_header_mm", "figure_footer_mm", "minimum_matrix_slot_mm",
+             "combined_title_size_pt", "combined_count_size_pt", "combined_note_size_pt",
+             "a4_printable_width_mm", "a4_printable_height_mm",
+             "combined_title_print_pt", "combined_count_print_pt", "combined_note_print_pt")) {
+  x <- get(nm)
+  if (!is.numeric(x) || length(x) != 1L || !is.finite(x) || x <= 0)
+    stop(nm, " must be one positive finite number.")
+}
+for (nm in c("figure_width_mm", "figure_height_mm")) {
+  x <- get(nm)
+  if (!is.null(x) && (!is.numeric(x) || length(x) != 1L || !is.finite(x) || x <= 0))
+    stop(nm, " must be NULL or one positive finite number.")
+}
+for (nm in c("figure_margin_mm", "panel_gap_x_mm", "panel_gap_y_mm",
+             "axis_label_gap_mm", "label_outer_padding_mm")) {
+  x <- get(nm)
+  if (!is.numeric(x) || length(x) != 1L || !is.finite(x) || x < 0)
+    stop(nm, " must be one nonnegative finite number.")
+}
+if (combined_cell_size_mm < combined_axis_text_size_pt * 25.4 / 72 * 1.08)
+  stop("Increase combined_cell_size_mm or reduce combined_axis_text_size_pt so adjacent taxon labels fit.")
+if (!is.character(timepoint_labels) || length(timepoint_labels) != 3L ||
+    anyNA(timepoint_labels) || any(!nzchar(timepoint_labels)))
+  stop("timepoint_labels must contain three nonempty strings.")
+if (!is.character(combined_font_family) || length(combined_font_family) != 1L ||
+    !combined_font_family %in% c("Helvetica", "Times", "Courier"))
+  stop("Use a standard PDF font: Helvetica, Times, or Courier.")
+if (!is.character(original_genus_inclusion_text) ||
+    length(original_genus_inclusion_text) != 1L || is.na(original_genus_inclusion_text) ||
+    !nzchar(original_genus_inclusion_text))
+  stop("original_genus_inclusion_text must be one nonempty string.")
+order_mode <- match.arg(order_mode, c("shared_cluster", "alphabetical"))
+show_values <- match.arg(show_values, c("auto", "always", "never"))
+if (!is.numeric(timepoints) || !length(timepoints) || anyNA(timepoints) ||
+    any(!timepoints %in% 1:3)) stop("timepoints must contain 1, 2, and/or 3.")
+timepoints <- unique(timepoints)
+if (save_combined_heatmap && !all(1:3 %in% timepoints))
+  stop("The combined layout requires timepoints <- 1:3. For a subset, set save_combined_heatmap <- FALSE.")
+if (!is.numeric(r_grid) || !length(r_grid) || any(!is.finite(r_grid)) ||
+    any(r_grid < 0 | r_grid > 1)) stop("r_grid must contain cutoffs in [0,1].")
+if (!is.finite(cell_size_inches) || cell_size_inches <= 0 ||
+    !is.finite(png_dpi) || png_dpi <= 0) stop("Plot size/dpi must be positive.")
+if (is.null(output_dir)) {
+  output_dir <- sprintf("SparCC_zoomable_q%s_%s_r%s_%s_same%s", q_all, q_controls,
+                        r_all, r_controls, require_same_direction)
+}
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+sheets <- paste("Timepoint", timepoints)
+if (!all(sheets %in% readxl::excel_sheets(xlsx_file)))
+  stop("Missing sheet(s): ", paste(setdiff(sheets,
+                                        readxl::excel_sheets(xlsx_file)),
+                                 collapse = ", "))
+
+read_pairs <- function(tp) {
+  # Text import preserves suffixes and avoids column-type guessing.
+  # Excel date cells become serial-number text: suspicious labels are flagged.
+  d <- as.data.frame(readxl::read_excel(xlsx_file, sheet = paste("Timepoint", tp),
+                                      col_types = "text", .name_repair = "unique"))
+  names(d) <- trimws(names(d))
+  required <- c("timepoint", "subset", "genus1", "genus2", "r_sparcc", "q", "status")
+  if (!all(required %in% names(d))) stop("Missing columns at timepoint ", tp)
+  d <- d[, required]
+  for (nm in c("subset", "genus1", "genus2", "status")) d[[nm]] <- trimws(d[[nm]])
+  d$timepoint <- suppressWarnings(as.numeric(d$timepoint))
+  d$r_sparcc <- suppressWarnings(as.numeric(d$r_sparcc))
+  d$q <- suppressWarnings(as.numeric(d$q))
+  valid <- !is.na(d$timepoint) & d$timepoint == tp &
+    d$subset %in% c("all_animals", "controls") & d$status %in% "ok" &
+    !is.na(d$genus1) & !is.na(d$genus2) &
+    nzchar(d$genus1) & nzchar(d$genus2) &
+    is.finite(d$r_sparcc) & is.finite(d$q)
+  message("Timepoint ", tp, ": discarded ", sum(!valid),
+          " blank/header/invalid/non-ok rows.")
+  d <- d[valid, , drop = FALSE]
+  if (any(abs(d$r_sparcc) > 1 | d$q < 0 | d$q > 1))
+    stop("Out-of-range r/q at timepoint ", tp)
+  d <- d[d$genus1 != d$genus2, , drop = FALSE]
+  suspicious <- sort(unique(c(d$genus1, d$genus2)))
+  suspicious <- suspicious[grepl("^[0-9]+([.][0-9]+)?$|^[0-9]{4}-[0-9]{2}-[0-9]{2}",
+                                 suspicious)]
+  if (length(suspicious)) warning("Timepoint ", tp,
+    ": check possible Excel-converted taxon labels: ",
+    paste(suspicious, collapse = ", "), ". Labels retained without guessing replacements.")
+  # Match unordered pairs directly using the two genus columns.
+  # Never split gen_1_2: taxon names themselves contain underscores.
+  d$taxon1 <- pmin(d$genus1, d$genus2)
+  d$taxon2 <- pmax(d$genus1, d$genus2)
+  if (anyDuplicated(d[, c("subset", "taxon1", "taxon2")]))
+    stop("Duplicate unordered pairs at timepoint ", tp)
+  take_subset <- function(subset_name, suffix) {
+    z <- d[d$subset == subset_name, c("taxon1", "taxon2", "r_sparcc", "q")]
+    names(z)[3:4] <- paste0(c("r_", "q_"), suffix)
+    z
+  }
+  # Inner join: a pair must be reported in BOTH subsets to qualify.
+  z <- merge(take_subset("all_animals", "all"), take_subset("controls", "controls"),
+             by = c("taxon1", "taxon2"), sort = FALSE)
+  z$timepoint <- rep(tp, nrow(z))
+  z
+}
+
+filter_pairs <- function(d, cutoff_all = r_all, cutoff_controls = r_controls) {
+  keep <- d$q_all < q_all & d$q_controls < q_controls &
+    abs(d$r_all) > cutoff_all & abs(d$r_controls) > cutoff_controls
+  if (require_same_direction) keep <- keep & d$r_all * d$r_controls > 0
+  d[keep, , drop = FALSE]
+}
+pair_stats <- function(d, tp, ca, cc) {
+  data.frame(timepoint = tp, q_all_cutoff = q_all, q_controls_cutoff = q_controls,
+             r_all_cutoff = ca, r_controls_cutoff = cc,
+             require_same_direction = require_same_direction,
+             pairs = nrow(d), taxa = length(unique(c(d$taxon1, d$taxon2))),
+             positive_all = sum(d$r_all > 0), negative_all = sum(d$r_all < 0),
+             opposite_direction = sum(d$r_all * d$r_controls < 0))
+}
+
+matched <- lapply(timepoints, read_pairs)
+selected <- lapply(matched, filter_pairs)
+all_selected <- do.call(rbind, selected)
+taxon_order <- sort(unique(c(all_selected$taxon1, all_selected$taxon2)))
+if (order_mode == "shared_cluster" && length(taxon_order) > 1L) {
+  # This consensus is ONLY a layout device, not a new correlation estimate.
+  # Unretained/unreported links are neutral (0) ONLY for ordering; plots use NA.
+  z <- all_selected
+  z$layout_r <- (z$r_all + z$r_controls) / 2
+  means <- aggregate(layout_r ~ taxon1 + taxon2, data = z, FUN = mean)
+  layout <- matrix(0, length(taxon_order), length(taxon_order),
+                   dimnames = list(taxon_order, taxon_order))
+  i <- match(means$taxon1, taxon_order); j <- match(means$taxon2, taxon_order)
+  layout[cbind(i, j)] <- layout[cbind(j, i)] <- means$layout_r
+  diag(layout) <- 1
+  taxon_order <- taxon_order[hclust(as.dist(1 - layout), method = "average")$order]
+}
+write.csv(data.frame(taxon = taxon_order),
+          file.path(output_dir, "shared_taxon_order.csv"), row.names = FALSE)
+
+draw_heatmap <- function(d, tp) {
+  taxa <- if (shared_axes) taxon_order else
+    taxon_order[taxon_order %in% unique(c(d$taxon1, d$taxon2))]
+  n_taxa <- length(taxa)
+  if (n_taxa < 2L) {
+    message("Timepoint ", tp, ": no qualifying pairs; heatmap skipped.")
+    return(invisible(NULL))
+  }
+  m <- matrix(NA_real_, n_taxa, n_taxa, dimnames = list(taxa, taxa))
+  i <- match(d$taxon1, taxa); j <- match(d$taxon2, taxa)
+  # Matrix row 1 appears at the top: lower = all animals; upper = controls.
+  m[cbind(pmax(i, j), pmin(i, j))] <- d$r_all
+  m[cbind(pmin(i, j), pmax(i, j))] <- d$r_controls
+  cells <- expand.grid(row = seq_len(n_taxa), col = seq_len(n_taxa))
+  cells$r <- as.vector(m)
+  p <- ggplot2::ggplot(cells, ggplot2::aes(x = col, y = row, fill = r)) +
+    ggplot2::geom_tile() +
+    ggplot2::geom_tile(data = cells[cells$row == cells$col, ],
+                       fill = "#C8C8C8") +
+    ggplot2::scale_fill_gradient2(low = negative_colour, mid = zero_colour,
+                                  high = positive_colour, midpoint = 0,
+                                  limits = c(-1, 1), na.value = "#F2F2F2",
+                                  name = "SparCC r") +
+    ggplot2::scale_x_continuous(breaks = seq_len(n_taxa), labels = taxa,
+                                expand = c(0, 0)) +
+    ggplot2::scale_y_reverse(breaks = seq_len(n_taxa), labels = taxa,
+                             expand = c(0, 0)) +
+    ggplot2::coord_fixed() +
+    ggplot2::labs(title = sprintf("Timepoint %s: %s taxa, %s qualifying pairs",
+                                  tp, n_taxa, nrow(d)),
+      subtitle = sprintf("Lower: all animals | Upper: controls | q < %g / %g; |r| > %g / %g; same direction: %s",
+                          q_all, q_controls, r_all, r_controls,
+                          require_same_direction),
+      caption = "Light grey: pair not retained (not r = 0). Dark grey: diagonal. Colour limits fixed at -1 and +1.",
+      x = NULL, y = NULL) +
+    ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(panel.grid = ggplot2::element_blank(),
+      axis.text.x = ggplot2::element_text(angle = 90, hjust = 1, vjust = 0.5,
+                                         size = axis_text_size),
+      axis.text.y = ggplot2::element_text(size = axis_text_size),
+      plot.title = ggplot2::element_text(face = "bold"))
+  if (show_values == "always" ||
+      (show_values == "auto" && n_taxa <= value_labels_max_taxa)) {
+    labels <- cells[is.finite(cells$r), ]
+    labels$value <- sprintf("%.2f", labels$r)
+    p <- p + ggplot2::geom_text(data = labels,
+                                ggplot2::aes(label = value), size = 2.1)
+  }
+  side <- max(10, n_taxa * cell_size_inches + 5)
+  stem <- file.path(output_dir, paste0("Timepoint_", tp, "_heatmap"))
+  if (save_pdf) ggplot2::ggsave(paste0(stem, ".pdf"), p, width = side,
+                               height = side, units = "in", limitsize = FALSE,
+                               bg = "white")
+  if (save_png) ggplot2::ggsave(paste0(stem, ".png"), p, width = side,
+                               height = side, units = "in", dpi = png_dpi,
+                               limitsize = FALSE, bg = "white")
+  invisible(p)
+}
+
+summary_rows <- vector("list", length(timepoints))
+sensitivity_rows <- list()
+for (k in seq_along(timepoints)) {
+  tp <- timepoints[k]
+  write.csv(selected[[k]], file.path(output_dir,
+                                    paste0("Timepoint_", tp, "_retained_pairs.csv")),
+            row.names = FALSE, na = "")
+  summary_rows[[k]] <- pair_stats(selected[[k]], tp, r_all, r_controls)
+  if (save_individual_heatmaps) draw_heatmap(selected[[k]], tp)
+  for (cutoff in r_grid) {
+    sensitivity_rows[[length(sensitivity_rows) + 1L]] <-
+      pair_stats(filter_pairs(matched[[k]], cutoff, cutoff), tp, cutoff, cutoff)
+  }
+}
+summary_table <- do.call(rbind, summary_rows)
+write.csv(summary_table, file.path(output_dir, "heatmap_summary.csv"), row.names = FALSE)
+write.csv(do.call(rbind, sensitivity_rows),
+          file.path(output_dir, "threshold_sensitivity.csv"), row.names = FALSE)
+
+# -------------------- ZOOMABLE SAME-CELL-SIZE COMPOSITE --------------------
+# Cells, labels and headers are placed in physical millimetres using grid.
+# The page grows to fit the matrices plus measured full-length taxon labels.
+# Every cell is a vector rectangle and every label remains searchable text.
+
+combined_matrix <- function(d) {
+  taxa <- if (shared_axes) taxon_order else
+    taxon_order[taxon_order %in% unique(c(d$taxon1, d$taxon2))]
+  n <- length(taxa)
+  m <- matrix(NA_real_, n, n, dimnames = list(taxa, taxa))
+  if (nrow(d)) {
+    i <- match(d$taxon1, taxa); j <- match(d$taxon2, taxa)
+    m[cbind(pmax(i, j), pmin(i, j))] <- d$r_all
+    m[cbind(pmin(i, j), pmax(i, j))] <- d$r_controls
+  }
+  m
+}
+
+combined_colours <- function(r) {
+  result <- rep("#F2F2F2", length(r))
+  good <- is.finite(r)
+  if (any(good)) {
+    ramp <- grDevices::colorRamp(c(negative_colour, zero_colour, positive_colour),
+                                 space = "Lab")
+    rgb_values <- ramp((pmax(-1, pmin(1, r[good])) + 1) / 2)
+    # Matrix first: pmin/pmax then preserve dimensions in R.
+    rgb_values <- pmin(pmax(rgb_values, 0), 255)
+    result[good] <- grDevices::rgb(rgb_values[, 1], rgb_values[, 2],
+                                   rgb_values[, 3], maxColorValue = 255)
+  }
+  result
+}
+
+measure_taxon_labels <- function(matrices) {
+  # Use a temporary PDF device with the same font as the final PDF; the file
+  # is removed afterwards. This measures labels before choosing page size.
+  tmp <- tempfile(fileext = ".pdf")
+  grDevices::pdf(tmp, width = 7, height = 7, family = combined_font_family,
+                 useDingbats = FALSE)
+  on.exit({ grDevices::dev.off(); unlink(tmp) }, add = TRUE)
+  grid::pushViewport(grid::viewport(gp = grid::gpar(
+    fontfamily = combined_font_family, fontsize = combined_axis_text_size_pt)))
+  widths <- vapply(matrices, function(m) {
+    labels <- rownames(m)
+    if (!length(labels)) return(0)
+    max(grid::convertWidth(grid::stringWidth(labels), "mm", valueOnly = TRUE))
+  }, numeric(1))
+  grid::popViewport()
+  widths
+}
+
+shared_figure_notes <- function() {
+  r_rule <- if (isTRUE(all.equal(r_all, r_controls)))
+    sprintf("|r| > %g in both", r_all) else
+    sprintf("|r| > %g (all), > %g (controls)", r_all, r_controls)
+  c(original_genus_inclusion_text,
+    sprintf("Retained pairs: q < %g (all), q < %g (controls); %s; %s.",
+      q_all, q_controls, r_rule,
+      if (require_same_direction) "same sign" else "either sign"),
+    "Lower: all animals. Upper: controls. Light grey: not retained. Dark grey: diagonal.")
+}
+
+measure_combined_annotations <- function(title_labels, count_labels, notes, fonts) {
+  tmp <- tempfile(fileext = ".pdf")
+  grDevices::pdf(tmp, width = 7, height = 7, family = combined_font_family,
+                 useDingbats = FALSE)
+  on.exit({ grDevices::dev.off(); unlink(tmp) }, add = TRUE)
+  widths_at <- function(labels, size, face = "plain") {
+    grid::pushViewport(grid::viewport(gp = grid::gpar(fontsize = size,
+      fontfamily = combined_font_family, fontface = face)))
+    widths <- grid::convertWidth(grid::stringWidth(labels), "mm", valueOnly = TRUE)
+    grid::popViewport()
+    widths
+  }
+  list(title_width = widths_at(title_labels, fonts$title, "bold"),
+       count_width = widths_at(count_labels, fonts$count),
+       notes_width = widths_at(notes, fonts$note))
+}
+
+calculate_combined_layout <- function(matrices, pair_counts) {
+  n <- vapply(matrices, nrow, integer(1))
+  if (!any(n > 0L)) return(NULL)
+  label_width <- measure_taxon_labels(matrices)
+  side <- n * combined_cell_size_mm
+  left_labels <- label_width + axis_label_gap_mm + label_outer_padding_mm
+  below_labels <- left_labels
+  title_labels <- paste(LETTERS[1:3], timepoint_labels)
+  count_labels <- sprintf("%s taxa; %s retained pairs", n,
+    format(pair_counts, big.mark = ",", scientific = FALSE, trim = TRUE))
+  notes <- shared_figure_notes()
+
+  # Text size and page size affect each other. Converge on a layout in which
+  # the A4 reduction leaves the requested title/count/note point sizes.
+  scale <- 1
+  converged <- FALSE
+  for (iteration in seq_len(80L)) {
+    fonts <- if (scale_headers_for_a4)
+      list(title = combined_title_print_pt / scale,
+           count = combined_count_print_pt / scale,
+           note = combined_note_print_pt / scale) else
+      list(title = combined_title_size_pt, count = combined_count_size_pt,
+           note = combined_note_size_pt)
+    measurements <- measure_combined_annotations(title_labels, count_labels, notes, fonts)
+    title_em <- fonts$title * 25.4 / 72
+    count_em <- fonts$count * 25.4 / 72
+    note_em <- fonts$note * 25.4 / 72
+    header_gap <- max(2, title_em * 0.30)
+    header <- max(panel_header_mm, title_em + count_em + 2 * header_gap)
+    slot_width <- pmax(side, minimum_matrix_slot_mm,
+                       measurements$title_width + 2 * header_gap,
+                       measurements$count_width + 2 * header_gap)
+    slot_height <- pmax(side, minimum_matrix_slot_mm)
+    widths <- left_labels + slot_width + label_outer_padding_mm
+    heights <- header + slot_height + below_labels
+
+    note_line <- note_em * 1.5
+    footer_gap <- note_em * 0.4
+    legend_bar_height <- max(3, if (scale_headers_for_a4) 1.8 / scale else 3)
+    legend_width <- max(70, if (scale_headers_for_a4) 40 / scale else 70)
+    note_y <- figure_margin_mm + note_em / 2 +
+      rev(seq.int(0L, length(notes) - 1L)) * note_line
+    tick_y <- figure_margin_mm + note_em / 2 + length(notes) * note_line + footer_gap
+    bar_y <- tick_y + note_em / 2 + footer_gap + legend_bar_height / 2
+    legend_title_y <- bar_y + legend_bar_height / 2 + footer_gap + count_em / 2
+    footer <- max(figure_footer_mm,
+                  legend_title_y - figure_margin_mm + count_em / 2 + footer_gap)
+    top_width <- widths[1] + panel_gap_x_mm + widths[2]
+    required_width <- 2 * figure_margin_mm +
+      max(top_width, widths[3], measurements$notes_width, legend_width)
+    required_height <- 2 * figure_margin_mm + max(heights[1:2]) +
+      panel_gap_y_mm + heights[3] + footer
+    width <- if (is.null(figure_width_mm)) required_width else figure_width_mm
+    height <- if (is.null(figure_height_mm)) required_height else figure_height_mm
+    if (width < required_width - 1e-7 || height < required_height - 1e-7)
+      stop(sprintf("Page cannot fit the text. Need at least %.2f x %.2f mm; use NULL for automatic sizing.",
+                   required_width, required_height))
+    if (max(width, height) > 5080)
+      stop("Page exceeds 200 inches. Reduce cell size or A4 target text sizes.")
+    next_scale <- min(1, a4_printable_width_mm / width, a4_printable_height_mm / height)
+    if (!scale_headers_for_a4 || abs(next_scale - scale) < 1e-8) {
+      converged <- TRUE
+      break
+    }
+    scale <- next_scale
+  }
+  if (!converged) stop("A4 text sizing did not converge. Reduce target font sizes or shorten the shared criteria text.")
+  top_left <- (width - top_width) / 2
+  origins_x <- c(top_left, top_left + widths[1] + panel_gap_x_mm,
+                 (width - widths[3]) / 2)
+  top_y <- height - figure_margin_mm
+  origins_top <- c(top_y, top_y,
+                   top_y - max(heights[1:2]) - panel_gap_y_mm)
+  matrix_left <- origins_x + left_labels + (slot_width - side) / 2
+  matrix_top <- origins_top - header
+  matrix_bottom <- matrix_top - side
+  positions <- data.frame(timepoint = 1:3, taxa = n,
+    cell_size_mm = combined_cell_size_mm, matrix_side_mm = side,
+    matrix_left_mm = matrix_left, matrix_bottom_mm = matrix_bottom,
+    matrix_top_mm = matrix_top, matrix_centre_x_mm = matrix_left + side / 2,
+    label_extent_mm = label_width, panel_width_mm = widths,
+    panel_height_mm = heights, title_top_mm = origins_top,
+    title_y_mm = origins_top - header_gap / 2 - title_em / 2,
+    count_y_mm = origins_top - header_gap / 2 - title_em - header_gap - count_em / 2)
+  list(width_mm = width, height_mm = height, positions = positions,
+       fonts = fonts, print_scale = next_scale, notes = notes,
+       note_y_mm = note_y, tick_y_mm = tick_y, bar_y_mm = bar_y,
+       legend_title_y_mm = legend_title_y, legend_width_mm = legend_width,
+       legend_bar_height_mm = legend_bar_height, count_labels = count_labels)
+}
+
+draw_combined <- function(matrices, layout, pair_counts) {
+  mm <- function(x) grid::unit(x, "mm")
+  text_at <- function(label, x, y, fontsize, fontface = "plain",
+                      just = "centre", rot = 0)
+    grid::grid.text(label, x = mm(x), y = mm(y), just = just, rot = rot,
+      gp = grid::gpar(fontsize = fontsize, fontface = fontface,
+                     fontfamily = combined_font_family, col = "#222222"))
+  grid::grid.newpage()
+  grid::grid.rect(gp = grid::gpar(fill = "white", col = NA))
+  for (k in 1:3) {
+    position <- layout$positions[k, ]
+    n <- position$taxa
+    title_x <- position$matrix_centre_x_mm
+    text_at(paste(LETTERS[k], timepoint_labels[k]), title_x,
+            position$title_y_mm, layout$fonts$title, "bold")
+    text_at(layout$count_labels[k], title_x, position$count_y_mm, layout$fonts$count)
+    if (n == 0L) {
+      text_at("No retained pairs", title_x, position$matrix_top_mm - 6,
+              combined_axis_text_size_pt)
+      next
+    }
+    cells <- expand.grid(row = seq_len(n), col = seq_len(n))
+    fill <- combined_colours(as.vector(matrices[[k]]))
+    fill[cells$row == cells$col] <- "#C8C8C8"
+    cell <- combined_cell_size_mm
+    grid::grid.rect(
+      x = mm(position$matrix_left_mm + (cells$col - 0.5) * cell),
+      y = mm(position$matrix_top_mm - (cells$row - 0.5) * cell),
+      width = mm(cell), height = mm(cell),
+      gp = grid::gpar(fill = fill, col = NA))
+    grid::grid.rect(x = mm(position$matrix_centre_x_mm),
+      y = mm(position$matrix_bottom_mm + position$matrix_side_mm / 2),
+      width = mm(position$matrix_side_mm), height = mm(position$matrix_side_mm),
+      gp = grid::gpar(fill = NA, col = "#999999", lwd = 0.4))
+    taxa <- rownames(matrices[[k]])
+    text_at(taxa, position$matrix_left_mm - axis_label_gap_mm,
+            position$matrix_top_mm - (seq_len(n) - 0.5) * cell,
+            combined_axis_text_size_pt, just = c("right", "centre"))
+    text_at(taxa, position$matrix_left_mm + (seq_len(n) - 0.5) * cell,
+            position$matrix_bottom_mm - axis_label_gap_mm,
+            combined_axis_text_size_pt, just = c("right", "centre"), rot = 90)
+  }
+  # Genus inclusion and correlation thresholds appear ONCE in this shared block.
+  centre <- layout$width_mm / 2
+  text_at("SparCC r", centre, layout$legend_title_y_mm, layout$fonts$count)
+  stops <- seq(-1, 1, length.out = 256)
+  grid::grid.rect(x = mm(centre - layout$legend_width_mm / 2 +
+                         (seq_along(stops) - 0.5) * layout$legend_width_mm / length(stops)),
+                  y = mm(layout$bar_y_mm),
+                  width = mm(layout$legend_width_mm / length(stops)),
+                  height = mm(layout$legend_bar_height_mm),
+                  gp = grid::gpar(fill = combined_colours(stops), col = NA))
+  for (tick in c(-1, -0.5, 0, 0.5, 1))
+    text_at(format(tick, trim = TRUE), centre + tick * layout$legend_width_mm / 2,
+            layout$tick_y_mm, layout$fonts$note)
+  text_at(layout$notes, centre, layout$note_y_mm, layout$fonts$note)
+}
+
+save_combined <- function() {
+  index <- match(1:3, timepoints)
+  matrices <- lapply(selected[index], combined_matrix)
+  pair_counts <- vapply(selected[index], nrow, integer(1))
+  layout <- calculate_combined_layout(matrices, pair_counts)
+  if (is.null(layout)) {
+    warning("No retained taxa at any timepoint; combined PDF skipped.")
+    return(invisible(NULL))
+  }
+  dimensions <- layout$positions
+  dimensions$retained_pairs <- pair_counts
+  dimensions$figure_width_mm <- layout$width_mm
+  dimensions$figure_height_mm <- layout$height_mm
+  dimensions$a4_print_scale <- layout$print_scale
+  dimensions$title_size_at_a4_pt <- layout$fonts$title * layout$print_scale
+  dimensions$count_size_at_a4_pt <- layout$fonts$count * layout$print_scale
+  dimensions$note_size_at_a4_pt <- layout$fonts$note * layout$print_scale
+  write.csv(dimensions, file.path(output_dir, "combined_panel_dimensions.csv"), row.names = FALSE)
+  displayed_taxa <- do.call(rbind, lapply(1:3, function(k)
+    data.frame(timepoint = rep(k, nrow(matrices[[k]])),
+               position = seq_len(nrow(matrices[[k]])),
+               taxon = as.character(rownames(matrices[[k]])))))
+  write.csv(displayed_taxa, file.path(output_dir, "combined_panel_taxon_order.csv"), row.names = FALSE)
+  stem <- file.path(output_dir, "Timepoints_1_2_3_zoomable_same_cell_size")
+  # One device / one grid.newpage() call = exactly one PDF page.
+  with_device <- function(open_device) {
+    open_device()
+    on.exit(grDevices::dev.off(), add = TRUE)
+    draw_combined(matrices, layout, pair_counts)
+  }
+  if (save_pdf) with_device(function()
+    grDevices::pdf(paste0(stem, ".pdf"), width = layout$width_mm / 25.4,
+                   height = layout$height_mm / 25.4, family = combined_font_family,
+                   paper = "special", onefile = TRUE, useDingbats = FALSE))
+  if (save_combined_png) with_device(function()
+    grDevices::png(paste0(stem, ".png"), width = layout$width_mm,
+                   height = layout$height_mm, units = "mm", res = combined_png_dpi,
+                   bg = "white"))
+  message(sprintf("Combined page: %.2f x %.2f mm; every cell %g x %g mm.",
+                  layout$width_mm, layout$height_mm,
+                  combined_cell_size_mm, combined_cell_size_mm))
+  message(sprintf("At A4 fit (190 x 277 mm by default): titles %.1f pt; counts %.1f pt; notes %.1f pt.",
+    layout$fonts$title * layout$print_scale,
+    layout$fonts$count * layout$print_scale,
+    layout$fonts$note * layout$print_scale))
+  invisible(layout)
+}
+
+if (save_combined_heatmap) save_combined()
+
+writeLines(capture.output(sessionInfo()), file.path(output_dir, "R_session_info.txt"))
+print(summary_table, row.names = FALSE)
+message("Finished. Outputs: ", normalizePath(output_dir))
+# The supplied q values are used unchanged; no FDR recalculation occurs here.
+
+```
+
